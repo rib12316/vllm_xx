@@ -376,8 +376,14 @@ if HAS_TRITON:
 
     @triton.jit
     def _from_e8m0(scale_q8, ACC: tl.constexpr):
-        nan = float("nan")
-        return tl.where(scale_q8 == 255, nan, (scale_q8.to(ACC) - 127.0).exp2())
+        # Bitcast avoids `ex2.approx.ftz.f32` flushing scale_q8 == 0 (2^-127).
+        u = scale_q8.to(tl.uint32)
+        bits = tl.where(
+            u == 0,
+            0x00400000,
+            tl.where(u == 255, 0x7FC00000, u << 23),
+        )
+        return bits.to(tl.float32, bitcast=True).to(ACC)
 
     @triton.jit
     def _e4m3_decode_mag(byte):
@@ -421,11 +427,14 @@ if HAS_TRITON:
         return tl.where((byte & 0x7F) == 0x7F, nan, val)
 
     @triton.jit
-    def _quant_group(x, gs, ss, S_DTYPE: tl.constexpr, ACC: tl.constexpr):
+    def _quant_group(x, gs, ss, valid_row, S_DTYPE: tl.constexpr, ACC: tl.constexpr):
         # Per-group AbsMax scale -> xs = x / (scale_q * gs), the decoded scale
         # and its storage byte / fp8 value.
         amax = x.abs().reduce(axis=-1, combine_fn=_amax_nan, keep_dims=True)
-        v = tldevice.div_rn(amax, ss * gs)
+        # Avoid SM120 div.rn.f32 slow-path branch on 0.0 numerators/subnormal
+        # denominators in masked padding rows (and all-zero MXFP4 groups).
+        safe_amax = tl.where(valid_row, amax, 1.0)
+        v = tldevice.div_rn(safe_amax, ss * gs)
         if tl.uint8 == S_DTYPE:
             scale_q8 = _to_e8m0(v)
             scale_q = _from_e8m0(scale_q8, ACC)
@@ -435,7 +444,13 @@ if HAS_TRITON:
         else:
             scale_q8 = v.to(tl.float32).to(S_DTYPE)
             scale_q = scale_q8.to(tl.float32).to(ACC)
-        xs = tldevice.div_rn(x, scale_q * gs)
+        denom = scale_q * gs
+        safe_x = tl.where(valid_row, x, 1.0)
+        if tl.uint8 == S_DTYPE:
+            safe_denom = tl.where(valid_row & (amax != 0.0), denom, 1.0)
+        else:
+            safe_denom = tl.where(valid_row, denom, 1.0)
+        xs = tldevice.div_rn(safe_x, safe_denom)
         return xs, scale_q, scale_q8
 
     @triton.jit
@@ -537,7 +552,14 @@ if HAS_TRITON:
             y = y.to(x_ptr.dtype.element_ty).to(tl.float32)
             gs = tl.load(gs_ptr).to(tl.float32)
             ss = tl.load(ss_ptr).to(tl.float32)
-            xs, _, scale_q8 = _quant_group(y, gs, ss, s_dtype, tl.float32)
+            xs, _, scale_q8 = _quant_group(
+                y,
+                gs,
+                ss,
+                mask_m[:, None, None] & mask_c[None, :, None],
+                s_dtype,
+                tl.float32,
+            )
             packed = _round_pack(xs, HW_CVT).reshape(TILE_M, WIDTH // 2)
             colq = c0 * (G // 2) + tl.arange(0, WIDTH // 2)
             tl.store(

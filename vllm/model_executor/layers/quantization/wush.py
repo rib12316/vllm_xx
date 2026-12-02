@@ -15,7 +15,6 @@ where ``T`` is the block transform applied to the activation before FP4
 quantization (the weight is already stored in the transformed space).
 """
 
-import functools
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -37,6 +36,7 @@ from vllm.model_executor.layers.quantization.base_config import (
     QuantizationConfig,
     QuantizeMethodBase,
 )
+from vllm.model_executor.layers.quantization.utils import wush_triton_ops
 from vllm.model_executor.layers.quantization.utils.nvfp4_utils import (
     cutlass_fp4_supported,
 )
@@ -49,6 +49,7 @@ from vllm.utils.b12x import get_b12x_blockscaled, get_b12x_intrinsics
 from vllm.utils.flashinfer import (
     flashinfer_scaled_fp4_mm,
     has_flashinfer,
+    has_flashinfer_b12x_gemm,
     has_flashinfer_cutedsl,
 )
 from vllm.utils.math_utils import round_up
@@ -78,12 +79,14 @@ _SCALAR_NAMES = (
     "activation_scale_scale",
 )
 _QKV_SHARD_INDEX = {"q": 0, "k": 1, "v": 2}
+_FLASHINFER_BACKENDS = {
+    "flashinfer_cute_dsl": "cute-dsl",
+    "flashinfer_b12x": "b12x",
+    "flashinfer_cutlass": "cutlass",
+}
 
 
-@functools.cache
 def _triton_ops():
-    from vllm.model_executor.layers.quantization.utils import wush_triton_ops
-
     return wush_triton_ops
 
 
@@ -587,7 +590,7 @@ class WushLinearMethod(LinearMethodBase):
                 y = layer.wush_b12x_blockscaled.mm_mxfp4(
                     a_fp4, a_scale, sh.weight, sh.scale, out_dtype=x2d.dtype
                 )
-                y = y * sh.alpha
+                y = (y * sh.alpha).to(x2d.dtype)
             else:
                 y = flashinfer_scaled_fp4_mm(
                     a_fp4,
@@ -596,9 +599,7 @@ class WushLinearMethod(LinearMethodBase):
                     sh.scale,
                     sh.alpha,
                     x2d.dtype,
-                    backend="cute-dsl"
-                    if backend == "flashinfer_cute_dsl"
-                    else "cutlass",
+                    backend=_FLASHINFER_BACKENDS[backend],
                     block_size=32 if is_mx else 16,
                     use_nvfp4=not is_mx,
                 )
@@ -735,12 +736,28 @@ def _load_matrix(
         and len(indices) == len(sizes)
         and isinstance(layer, StackedColumnParallelLinear)
     ):
-        # Fused on disk: one tensor holds every shard of this rank.
-        if loaded_weight.shape != param.shape:
-            raise ValueError(
-                f"{name} shape {loaded_weight.shape} does not match {param.shape}"
-            )
-        param.data.copy_(loaded_weight)
+        # Fused on disk: either already sharded for this rank or full-width
+        # concatenated shards that must be sliced per logical projection.
+        if loaded_weight.shape == param.shape:
+            param.data.copy_(loaded_weight)
+        else:
+            full_sizes = list(getattr(layer, "output_sizes", ()))
+            if len(full_sizes) != len(sizes) or loaded_weight.shape != (
+                sum(full_sizes),
+                cols,
+            ):
+                raise ValueError(
+                    f"{name} shape {loaded_weight.shape} does not match {param.shape}"
+                )
+            full_offset = 0
+            local_offset = 0
+            for i, (full_sz, local_sz) in enumerate(zip(full_sizes, sizes)):
+                start = full_offset + _shard_rank(layer, i) * local_sz
+                param.data.narrow(0, local_offset, local_sz).copy_(
+                    loaded_weight.narrow(0, start, local_sz)
+                )
+                full_offset += full_sz
+                local_offset += local_sz
     elif (
         shard_id is None
         and loaded_weight.shape[0] != total
@@ -815,12 +832,25 @@ def _select_backend(is_mxfp4: bool, requested: str, device: torch.device) -> str
         return "emulation"
 
     if is_mxfp4:
-        order = ("flashinfer_cute_dsl", "b12x")
-        aliases = {"flashinfer": ("flashinfer_cute_dsl",), "b12x": ("b12x",)}
-    else:
-        order = ("flashinfer_cute_dsl", "flashinfer_cutlass", "cutlass")
+        order = ("flashinfer_cute_dsl", "flashinfer_b12x", "b12x")
         aliases = {
-            "flashinfer": ("flashinfer_cute_dsl", "flashinfer_cutlass"),
+            "flashinfer": ("flashinfer_cute_dsl", "flashinfer_b12x"),
+            "b12x": ("flashinfer_b12x", "b12x"),
+        }
+    else:
+        order = (
+            "flashinfer_cute_dsl",
+            "flashinfer_b12x",
+            "flashinfer_cutlass",
+            "cutlass",
+        )
+        aliases = {
+            "flashinfer": (
+                "flashinfer_cute_dsl",
+                "flashinfer_b12x",
+                "flashinfer_cutlass",
+            ),
+            "b12x": ("flashinfer_b12x",),
             "cutlass": ("cutlass",),
         }
     candidates = order if requested == "auto" else aliases.get(requested, ())
@@ -838,17 +868,21 @@ def _select_backend(is_mxfp4: bool, requested: str, device: torch.device) -> str
 
 def _backend_available(backend: str, is_mxfp4: bool) -> bool:
     if backend == "flashinfer_cute_dsl":
-        if not has_flashinfer_cutedsl():
-            return False
-        if is_mxfp4:
-            return current_platform.has_device_capability(100)
-        return current_platform.is_device_capability_family(100)
+        return (
+            current_platform.is_device_capability_family(100)
+            and has_flashinfer_cutedsl()
+        )
+    if backend == "flashinfer_b12x":
+        return (
+            current_platform.is_device_capability_family(120)
+            and has_flashinfer_b12x_gemm()
+        )
     if backend == "flashinfer_cutlass":
-        return cutlass_fp4_supported() and has_flashinfer()
+        return (not is_mxfp4) and cutlass_fp4_supported() and has_flashinfer()
     if backend == "cutlass":
-        return cutlass_fp4_supported()
+        return (not is_mxfp4) and cutlass_fp4_supported()
     if backend == "b12x":
-        if not current_platform.is_device_capability_family(120):
+        if not is_mxfp4 or not current_platform.is_device_capability_family(120):
             return False
         blockscaled = get_b12x_blockscaled()
         if blockscaled is None or get_b12x_intrinsics() is None:

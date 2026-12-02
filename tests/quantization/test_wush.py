@@ -153,8 +153,10 @@ def _ref_quant_dequant(
     values = torch.tensor(_E2M1_VALUES)
     distance = (q.unsqueeze(-1) - values).abs()
     tied = distance == distance.amin(dim=-1, keepdim=True)
-    distance = torch.where(tied & _EVEN_CODE, distance, torch.inf)
-    return values[distance.argmin(dim=-1)] * (scale * global_scale)
+    even_tied = tied & _EVEN_CODE
+    winner = torch.where(even_tied.any(dim=-1, keepdim=True), even_tied, tied)
+    idx = winner.to(torch.int64).argmax(dim=-1)
+    return (values[idx] * (scale * global_scale)).flatten(start_dim=-2)
 
 
 def _ref_forward(
@@ -171,7 +173,7 @@ def _ref_forward(
         f["scale_dtype"],
         ckpt["activation_scale_scale"],
         ckpt["activation_global_scale"],
-    ).flatten(start_dim=-2)
+    )
     scale = ckpt["scale_quant"].float()[..., None]
     w = _unpack(ckpt["e2m1"]).unflatten(-1, (-1, f["group_size"]))
     w = (w * (scale * ckpt["weight_global_scale"])).flatten(start_dim=-2)
@@ -233,6 +235,7 @@ def _stacked_checkpoint(
     dtype: torch.dtype,
     transform: str | None,
     shared: bool,
+    k: int = _K,
     seed: int = 0,
 ) -> list[dict]:
     """One checkpoint shard per logical projection.
@@ -246,6 +249,7 @@ def _stacked_checkpoint(
             fmt,
             n,
             dtype,
+            k=k,
             transform=transform,
             seed=seed + i,
             weight_global_scale=0.5 if shared else 0.25 * (i + 1),
@@ -275,11 +279,8 @@ def _offsets(sizes: list[int]) -> list[tuple[int, int]]:
 
 
 def _rank_rows(sizes: list[int], tp_rank: int, tp_size: int) -> list[tuple[int, int]]:
-    """Rows of each logical projection held by `tp_rank`."""
-    return [
-        (start + tp_rank * size // tp_size, size // tp_size)
-        for start, size in _offsets(sizes)
-    ]
+    """Rows of each logical projection held by `tp_rank` (within its shard)."""
+    return [(tp_rank * size // tp_size, size // tp_size) for size in sizes]
 
 
 _TENSOR_NAMES = ("e2m1", "scale_quant", "transform")
@@ -317,6 +318,7 @@ def _build(
     n: int,
     dtype: torch.dtype,
     *,
+    k: int = _K,
     tp_rank: int = 0,
     tp_size: int = 1,
     config: WushConfig | None = None,
@@ -329,7 +331,7 @@ def _build(
         set_default_torch_dtype(dtype),
     ):
         layer = _SINGLE_LAYERS[kind](
-            _K, n, bias=bias, quant_config=config or WushConfig(), prefix=_PREFIX
+            k, n, bias=bias, quant_config=config or WushConfig(), prefix=_PREFIX
         )
     return layer, layer.quant_method
 
@@ -433,7 +435,7 @@ def test_quantize_fp4_torch_round_to_nearest_even(fmt, m):
     )
     # The same rounded codes and scales as the reference, in element order.
     assert torch.equal(
-        dequantized.flatten(start_dim=-2),
+        dequantized,
         _ref_quant_dequant(
             x, f["group_size"], f["scale_dtype"], f["scale_scale"], f["global_scale"]
         ),
@@ -469,7 +471,7 @@ def test_transform_quantize_cpu_matches_reference(fmt, dtype, transform, m, swiz
     a = x if t is None else _ref_block_transform(x, t)
     reference = _ref_quant_dequant(
         a, f["group_size"], f["scale_dtype"], f["scale_scale"], f["global_scale"]
-    ).flatten(start_dim=-2)
+    )
 
     torch_out = wush_triton_ops.wush_transform_quantize_torch(
         x,
@@ -497,7 +499,10 @@ def test_transform_quantize_cpu_matches_reference(fmt, dtype, transform, m, swiz
     )
     # The CPU entry point is the torch composition, flattened to 2-D.
     assert torch.equal(packed, _view_u8(torch_out[0]).reshape(2 * m, _K // 2))
-    assert torch.equal(_view_u8(scale), _view_u8(torch_out[1]))
+    expected_scale = _view_u8(torch_out[1])
+    if not swizzle:
+        expected_scale = expected_scale.reshape(2 * m, c)
+    assert torch.equal(_view_u8(scale), expected_scale)
     if m == 0:
         assert scale.numel() == 0
         return
@@ -510,7 +515,7 @@ def test_transform_quantize_cpu_matches_reference(fmt, dtype, transform, m, swiz
         packed, row_major, f["global_scale"], torch.float32
     )
     # Same codes and scales as the reference, ties included.
-    assert torch.equal(dequantized, reference)
+    assert torch.equal(dequantized, reference.reshape(2 * m, _K))
 
 
 # ------------------------------------------------------- ops: scale layout
@@ -569,7 +574,12 @@ def test_pad_weight_and_scales_aligns_and_matches_swizzle(fmt, swizzle):
     assert weight_pad[:n, k // 2 :].count_nonzero() == 0
 
     assert scale_pad.dtype == f["scale_dtype"]
-    assert scale_pad.shape == (n_pad, k_pad // g)
+    expected_scale_shape = (
+        (_round_up(n_pad, 128), _round_up(k_pad // g, 4))
+        if swizzle
+        else (n_pad, k_pad // g)
+    )
+    assert scale_pad.shape == expected_scale_shape
     rows = (
         wush_triton_ops.unswizzle_fp4_scales_torch(scale_pad, n_pad, k_pad // g)
         if swizzle
@@ -879,7 +889,7 @@ def test_qkv_fuses_only_identical_shards(fmt, shared):
     assert len(layer.wush_shards) == (1 if shared else len(_QKV))
     out = method.apply(layer, x)
     assert out.shape == (5, sum(_QKV))
-    _assert_close(out, _standalone_outputs(shards, _offsets(_QKV), fmt, x))
+    _assert_close(out, _standalone_outputs(shards, [(0, s) for s in _QKV], fmt, x))
     _assert_close(
         out, torch.cat([_ref_forward(x, shard, fmt) for shard in shards], dim=-1)
     )
@@ -1025,9 +1035,10 @@ def _gpu_quantize_args(fmt, transform, shape, dtype=torch.bfloat16):
 @pytest.mark.parametrize("swizzle", [False, True])
 @pytest.mark.parametrize("m", [0, 1, 7, 16, 33, 129])
 @pytest.mark.parametrize("transform", ["3d", "2d", None])
+@pytest.mark.parametrize("dtype", _ACT_DTYPES)
 @pytest.mark.parametrize("fmt", _FORMAT_NAMES)
-def test_triton_fused_quantize_matches_torch(fmt, transform, m, swizzle):
-    f, t, x = _gpu_quantize_args(fmt, transform, (m, _K))
+def test_triton_fused_quantize_matches_torch(fmt, dtype, transform, m, swizzle):
+    f, t, x = _gpu_quantize_args(fmt, transform, (m, _K), dtype=dtype)
     c = _K // f["group_size"]
     ss = torch.tensor(f["scale_scale"], device="cuda")
     gs = torch.tensor(f["global_scale"], device="cuda")
@@ -1041,11 +1052,6 @@ def test_triton_fused_quantize_matches_torch(fmt, transform, m, swizzle):
         f["global_scale"],
         swizzle=swizzle,
     )
-    ref_row_major = ref_scale.reshape(m, c)
-    if swizzle:
-        ref_swizzled = ref_scale
-    else:
-        ref_swizzled = wush_triton_ops.swizzle_fp4_scales_torch(ref_row_major)
 
     packed, scale = wush_triton_ops.wush_transform_quantize_fp4(
         x, t, f["group_size"], fmt == "mxfp4", ss, gs, swizzle=swizzle
@@ -1063,9 +1069,58 @@ def test_triton_fused_quantize_matches_torch(fmt, transform, m, swizzle):
     row_major = (
         wush_triton_ops.unswizzle_fp4_scales_torch(scale, m, c) if swizzle else scale
     )
+    ref_row_major = (
+        wush_triton_ops.unswizzle_fp4_scales_torch(ref_scale, m, c)
+        if swizzle
+        else ref_scale.reshape(m, c)
+    )
     assert torch.equal(_view_u8(row_major), _view_u8(ref_row_major))
     if swizzle:
-        assert torch.equal(_view_u8(scale), _view_u8(ref_swizzled))
+        assert torch.equal(_view_u8(scale), _view_u8(ref_scale))
+
+
+@requires_triton
+@pytest.mark.parametrize("fmt", _FORMAT_NAMES)
+def test_triton_fused_quantize_zero_group_and_asymmetric_transform(fmt):
+    """Guard against MXFP4 subnormal flush-to-zero on all-zero groups and
+    verify non-symmetric `T` computes `X @ T^T` (not `X @ T`)."""
+    f = _FORMATS[fmt]
+    g = f["group_size"]
+    ss = torch.tensor(f["scale_scale"], device="cuda")
+    gs = torch.tensor(f["global_scale"], device="cuda")
+
+    # All-zero input must match torch bit-for-bit (no 0x77 from FTZ).
+    x_zero = torch.zeros((16, 128), dtype=torch.bfloat16, device="cuda")
+    ref_p, ref_s = wush_triton_ops.wush_transform_quantize_torch(
+        x_zero, None, g, f["scale_dtype"], ss, gs, swizzle=True
+    )
+    got_p, got_s = wush_triton_ops.wush_transform_quantize_fp4(
+        x_zero, None, g, fmt == "mxfp4", ss, gs, swizzle=True
+    )
+    assert torch.equal(got_p, ref_p)
+    assert torch.equal(_view_u8(got_s), _view_u8(ref_s))
+
+    # Strongly asymmetric transform catches any X @ T vs X @ T^T swap.
+    gen = torch.Generator().manual_seed(91)
+    t = (
+        torch.randn((128 // g, g, g), generator=gen) * 0.3
+        + torch.triu(torch.ones(g, g), diagonal=1) * 0.25
+    ).to(device="cuda", dtype=torch.bfloat16)
+    x = (torch.randn((17, 128), generator=gen) * 0.4).to(
+        device="cuda", dtype=torch.bfloat16
+    )
+    ref_p, ref_s = wush_triton_ops.wush_transform_quantize_torch(
+        x, t, g, f["scale_dtype"], ss, gs, swizzle=True
+    )
+    wrong_p, _ = wush_triton_ops.wush_transform_quantize_torch(
+        x, t.transpose(-1, -2).contiguous(), g, f["scale_dtype"], ss, gs, swizzle=True
+    )
+    assert not torch.equal(ref_p, wrong_p)
+    got_p, got_s = wush_triton_ops.wush_transform_quantize_fp4(
+        x, t, g, fmt == "mxfp4", ss, gs, swizzle=True
+    )
+    assert torch.equal(got_p, ref_p)
+    assert torch.equal(_view_u8(got_s), _view_u8(ref_s))
 
 
 @requires_triton
@@ -1089,7 +1144,7 @@ def test_triton_fused_quantize_accepts_3d_input(fmt, swizzle):
     )
     assert packed.shape == (6, _K // 2)
     assert torch.equal(packed, _view_u8(ref_packed).reshape(6, _K // 2))
-    assert torch.equal(_view_u8(scale), _view_u8(ref_scale))
+    assert torch.equal(_view_u8(scale), _view_u8(ref_scale).reshape(scale.shape))
 
 
 _GPU_K = 256
@@ -1097,9 +1152,9 @@ _GPU_M = 129
 _GPU_KINDS = ["single", "gate_up_fused", "gate_up_split", "qkv_fused"]
 # requested backend -> the GEMM backends `WushConfig.backend` may resolve to
 _NATIVE_ALIASES = {
-    "flashinfer": ("flashinfer_cute_dsl", "flashinfer_cutlass"),
+    "flashinfer": ("flashinfer_cute_dsl", "flashinfer_b12x", "flashinfer_cutlass"),
     "cutlass": ("cutlass",),
-    "b12x": ("b12x",),
+    "b12x": ("flashinfer_b12x", "b12x"),
 }
 
 
@@ -1116,29 +1171,48 @@ def _native_cases() -> list:
     return cases
 
 
-def _gpu_case(kind, fmt, backend, with_bias):
+def _gpu_case(
+    kind,
+    fmt,
+    backend,
+    with_bias,
+    *,
+    k: int = _GPU_K,
+    n_single: int = 128,
+    weight_global_scale: float = 0.5,
+):
     """A loaded CUDA layer of `kind`, with its method, input and bias."""
     dtype = torch.bfloat16
     gen = torch.Generator().manual_seed(41)
-    x = (torch.randn(_GPU_M, _GPU_K, generator=gen) * 0.25).to(dtype).cuda()
+    x = (torch.randn(_GPU_M, k, generator=gen) * 0.25).to(dtype).cuda()
     if kind == "single":
-        sizes = [128]
+        sizes = [n_single]
         layer, method = _build(
-            "replicated", 128, dtype, config=WushConfig(backend=backend), device="cuda"
+            "replicated",
+            n_single,
+            dtype,
+            k=k,
+            config=WushConfig(backend=backend),
+            device="cuda",
         )
-        _load(layer, _make_checkpoint(fmt, 128, dtype, k=_GPU_K))
+        _load(
+            layer,
+            _make_checkpoint(
+                fmt,
+                n_single,
+                dtype,
+                k=k,
+                weight_global_scale=weight_global_scale,
+            ),
+        )
     else:
         stacked = "qkv" if kind.startswith("qkv") else "gate_up"
-        sizes = (
-            [_GPU_K // 2, _GPU_K // 4, _GPU_K // 4]
-            if stacked == "qkv"
-            else [_GPU_K // 8, _GPU_K // 4]
-        )
+        sizes = [k // 2, k // 4, k // 4] if stacked == "qkv" else [k // 8, k // 4]
         shards = _stacked_checkpoint(
-            sizes, fmt, dtype, "3d", not kind.endswith("split")
+            sizes, fmt, dtype, "3d", not kind.endswith("split"), k=k
         )
         layer, method = _build_stacked(
-            stacked, dtype, k=_GPU_K, config=WushConfig(backend=backend), device="cuda"
+            stacked, dtype, k=k, config=WushConfig(backend=backend), device="cuda"
         )
         shard_ids = _QKV_SHARD_IDS if stacked == "qkv" else (0, 1)
         for shard_id, shard in zip(shard_ids, shards):
@@ -1160,23 +1234,50 @@ def test_native_backend_matches_emulation(fmt, requested, kind, with_bias):
     method, layer, _, _ = _gpu_case(kind, fmt, requested, with_bias)
     assert emul_layer.wush_backend == "emulation"
     assert layer.wush_backend in _NATIVE_ALIASES[requested]
-    # alpha = activation global scale * weight global scale of the shared shard.
-    alpha = _FORMATS[fmt]["global_scale"] * 0.5
+    # alpha = activation global scale * weight global scale of shard 0.
+    w_gs = 0.25 if kind.endswith("split") else 0.5
+    alpha = _FORMATS[fmt]["global_scale"] * w_gs
     assert layer.wush_shards[0].alpha.item() == pytest.approx(alpha)
 
     out = method.apply(layer, x, bias)
+    assert out.dtype == x.dtype
     assert out.shape == x.shape[:-1] + (layer.wush_output_size_per_partition,)
     assert torch.isfinite(out).all()
-    _assert_close(out, emul_method.apply(emul_layer, x, bias))
+    # Native FP4 GEMMs accumulate in fp32 directly from FP4 operands, whereas
+    # emulation dequantizes both operands to bf16 before matmul (~1-2 bf16 ULP).
+    torch.testing.assert_close(
+        out, emul_method.apply(emul_layer, x, bias), rtol=2.5e-2, atol=1e-1
+    )
+
+
+@requires_blackwell
+@pytest.mark.parametrize("fmt", _FORMAT_NAMES)
+def test_native_backend_non_aligned_and_mxfp4_alpha_one_ninth(fmt):
+    """Verify non-aligned N/K padding+slicing and WUSH MXFP4 alpha = 1/9."""
+    w_gs = 1.0 / 3.0 if fmt == "mxfp4" else 0.25
+    emul_method, emul_layer, x, bias = _gpu_case(
+        "single", fmt, "emulation", True, k=96, n_single=50, weight_global_scale=w_gs
+    )
+    method, layer, _, _ = _gpu_case(
+        "single", fmt, "auto", True, k=96, n_single=50, weight_global_scale=w_gs
+    )
+    assert layer.wush_backend != "emulation"
+    if fmt == "mxfp4":
+        assert layer.wush_shards[0].alpha.item() == pytest.approx(1.0 / 9.0)
+    out = method.apply(layer, x, bias)
+    ref = emul_method.apply(emul_layer, x, bias)
+    assert out.shape == (_GPU_M, 50) and out.dtype == x.dtype
+    _assert_close(out, ref)
 
 
 @requires_cuda
 @pytest.mark.parametrize(
     "backend", ["emulation", pytest.param("auto", marks=requires_blackwell)]
 )
+@pytest.mark.parametrize("kind", ["single", "gate_up_split"])
 @pytest.mark.parametrize("fmt", _FORMAT_NAMES)
-def test_cuda_graph_capture_and_replay(fmt, backend):
-    method, layer, _, _ = _gpu_case("single", fmt, backend, with_bias=False)
+def test_cuda_graph_capture_and_replay(fmt, kind, backend):
+    method, layer, _, _ = _gpu_case(kind, fmt, backend, with_bias=False)
     static_x = torch.randn((4, _GPU_K), dtype=torch.bfloat16, device="cuda")
     method.apply(layer, static_x)  # warm-up launch before capture
     graph = torch.cuda.CUDAGraph()
@@ -1196,10 +1297,41 @@ def test_cuda_graph_capture_and_replay(fmt, backend):
 @pytest.mark.parametrize("kind", ["single", "gate_up_split"])
 @pytest.mark.parametrize("fmt", _FORMAT_NAMES)
 def test_torch_compile_smoke(fmt, kind, backend):
+    torch._dynamo.reset()
     method, layer, x, bias = _gpu_case(kind, fmt, backend, with_bias=True)
     eager = method.apply(layer, x, bias)
     _assert_close(torch.compile(method.apply, dynamic=False)(layer, x, bias), eager)
-    _assert_close(
-        torch.compile(method.apply, dynamic=True)(layer, x[:5], bias),
-        method.apply(layer, x[:5], bias),
-    )
+    torch._dynamo.reset()
+    compiled_dyn = torch.compile(method.apply, dynamic=True)
+    for m in (1, 16, 128):
+        xm = x[:m]
+        _assert_close(compiled_dyn(layer, xm, bias), method.apply(layer, xm, bias))
+
+
+@requires_triton
+@pytest.mark.parametrize("fmt", _FORMAT_NAMES)
+def test_custom_op_torch_compile_fullgraph(fmt):
+    """Verify `torch.ops.vllm.wush_transform_quantize_fp4` traces fullgraph
+    with accurate fake_impl across dynamic M values."""
+    torch._dynamo.reset()
+    f = _FORMATS[fmt]
+    g = f["group_size"]
+    is_mx = fmt == "mxfp4"
+    t = _make_checkpoint(fmt, _N, torch.bfloat16, k=_GPU_K, transform="3d")[
+        "transform"
+    ].cuda()
+    ss = torch.tensor(f["scale_scale"], device="cuda")
+    gs = torch.tensor(f["global_scale"], device="cuda")
+
+    def fn(x_in: torch.Tensor):
+        return torch.ops.vllm.wush_transform_quantize_fp4(
+            x_in, t, g, is_mx, ss, gs, True
+        )
+
+    compiled = torch.compile(fn, fullgraph=True, dynamic=True)
+    for m in (1, 16, 128):
+        xm = _randn((m, _GPU_K), torch.bfloat16, seed=m + 100).cuda()
+        p_c, s_c = compiled(xm)
+        p_e, s_e = fn(xm)
+        assert torch.equal(p_c, p_e)
+        assert torch.equal(_view_u8(s_c), _view_u8(s_e))
