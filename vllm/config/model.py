@@ -1500,6 +1500,7 @@ class ModelConfig:
                 "inc",
                 "moe_wna16",
                 "modelopt",
+                "wush",
                 "modelopt_fp4",
                 "modelopt_mxfp8",
                 "modelopt_int8",
