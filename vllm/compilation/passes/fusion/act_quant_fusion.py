@@ -10,6 +10,9 @@ from torch._ops import OpOverload
 
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
+from vllm.model_executor.layers.quantization.utils import (
+    wush_triton_ops as _wush_triton_ops,  # noqa: F401
+)
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kFp8Dynamic64Sym,
@@ -274,6 +277,114 @@ class SiluMulBlockQuantPattern(ActivationQuantPattern):
         return _replacement
 
 
+class SiluMulWushQuantPattern(VllmPatternReplacement):
+    """Fusion for SiluMul + WUSH block transform and FP4 quantization."""
+
+    def __init__(
+        self,
+        group_size: int,
+        is_mxfp4: bool,
+        swizzle: bool,
+        has_transform: bool,
+    ) -> None:
+        self.group_size = group_size
+        self.is_mxfp4 = is_mxfp4
+        self.swizzle = swizzle
+        self.has_transform = has_transform
+        self.silu_and_mul_matcher = MatcherSiluAndMul()
+
+    def get_inputs(self) -> list[torch.Tensor]:
+        input_ = self.silu_and_mul_matcher.empty(5, 2 * self.group_size)
+        scale_scale = self.empty_fp32(())
+        global_scale = self.empty_fp32(())
+        if self.has_transform:
+            transform = self.silu_and_mul_matcher.empty(
+                1, self.group_size, self.group_size
+            )
+            return [input_, transform, scale_scale, global_scale]
+        return [input_, scale_scale, global_scale]
+
+    @property
+    def pattern(self):
+        if self.has_transform:
+
+            def _pattern(
+                input: torch.Tensor,
+                transform: torch.Tensor,
+                scale_scale: torch.Tensor,
+                global_scale: torch.Tensor,
+            ) -> tuple[torch.Tensor, torch.Tensor]:
+                silu_out = self.silu_and_mul_matcher(input)
+                return torch.ops.vllm.wush_transform_quantize_fp4(
+                    silu_out,
+                    transform,
+                    self.group_size,
+                    self.is_mxfp4,
+                    scale_scale,
+                    global_scale,
+                    self.swizzle,
+                )
+
+            return _pattern
+
+        def _pattern_no_t(
+            input: torch.Tensor,
+            scale_scale: torch.Tensor,
+            global_scale: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            silu_out = self.silu_and_mul_matcher(input)
+            return torch.ops.vllm.wush_transform_quantize_fp4(
+                silu_out,
+                None,
+                self.group_size,
+                self.is_mxfp4,
+                scale_scale,
+                global_scale,
+                self.swizzle,
+            )
+
+        return _pattern_no_t
+
+    @property
+    def replacement(self):
+        if self.has_transform:
+
+            def _replacement(
+                input: torch.Tensor,
+                transform: torch.Tensor,
+                scale_scale: torch.Tensor,
+                global_scale: torch.Tensor,
+            ) -> tuple[torch.Tensor, torch.Tensor]:
+                return torch.ops.vllm.wush_silu_and_mul_transform_quantize_fp4(
+                    input,
+                    transform,
+                    self.group_size,
+                    self.is_mxfp4,
+                    scale_scale,
+                    global_scale,
+                    self.swizzle,
+                )
+
+            return _replacement
+
+        def _replacement_no_t(
+            input: torch.Tensor,
+            scale_scale: torch.Tensor,
+            global_scale: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            return torch.ops.vllm.wush_silu_and_mul_transform_quantize_fp4(
+                input,
+                None,
+                self.group_size,
+                self.is_mxfp4,
+                scale_scale,
+                global_scale,
+                self.swizzle,
+            )
+
+        return _replacement_no_t
+
+
 class ActivationQuantFusionPass(VllmFusionPatternMatcherPass):
     """This pass fuses a pre-defined set of custom ops into fused ops.
     It uses the torch pattern matcher to find the patterns and replace them.
@@ -290,6 +401,23 @@ class ActivationQuantFusionPass(VllmFusionPatternMatcherPass):
 
         if silu_and_mul_nvfp4_quant_supported:
             self.register(SiluMulNvfp4QuantPattern())
+
+        if current_platform.is_cuda() and hasattr(
+            torch.ops.vllm, "wush_silu_and_mul_transform_quantize_fp4"
+        ):
+            for (group_size, is_mxfp4), swizzle, has_transform in itertools.product(
+                [(32, True), (16, False)],
+                [True, False],
+                [True, False],
+            ):
+                self.register(
+                    SiluMulWushQuantPattern(
+                        group_size=group_size,
+                        is_mxfp4=is_mxfp4,
+                        swizzle=swizzle,
+                        has_transform=has_transform,
+                    )
+                )
 
         if current_platform.is_cuda():
             for (

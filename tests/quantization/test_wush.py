@@ -1335,3 +1335,350 @@ def test_custom_op_torch_compile_fullgraph(fmt):
         p_e, s_e = fn(xm)
         assert torch.equal(p_c, p_e)
         assert torch.equal(_view_u8(s_c), _view_u8(s_e))
+
+
+@requires_triton
+@pytest.mark.parametrize("swizzle", [False, True])
+def test_triton_nvfp4_hw_fp8_overflow_and_large_shape_heuristics(swizzle):
+    """Guard native E4M3FN scale clamping (> 448.0 -> 0x7e, never NaN 0x7f)
+    and verify both tile_m=32 and tile_m=16 heuristic branches."""
+    ss = torch.tensor(6.0, dtype=torch.float32, device="cuda")
+    gs = torch.tensor(0.01, dtype=torch.float32, device="cuda")
+    x = torch.zeros((130, 128), dtype=torch.bfloat16, device="cuda")
+    x[0, :16] = 50.0  # amax / (ss * gs) = 833.3 > 448.0
+    x[0, 32:48] = 1e-4  # subnormal E4M3 scale
+    x[1:] = _randn((129, 128), torch.bfloat16, seed=131).cuda() * 5.0
+
+    q_got, s_got = wush_triton_ops.wush_transform_quantize_fp4(
+        x, None, 16, False, ss, gs, swizzle=swizzle
+    )
+    q_ref, s_ref = wush_triton_ops.wush_transform_quantize_torch(
+        x, None, 16, torch.float8_e4m3fn, ss, gs, swizzle=swizzle
+    )
+    assert torch.equal(_view_u8(s_got), _view_u8(s_ref))
+    assert _view_u8(s_got)[0, 0].item() == 0x7E
+    # Mask out the all-zero group (row 0, cols 16:32) whose scale is 0.0.
+    q_got_nz, q_ref_nz = q_got.clone(), q_ref.clone()
+    q_got_nz[0, 8:16] = 0
+    q_ref_nz[0, 8:16] = 0
+    assert torch.equal(q_got_nz, q_ref_nz)
+
+    # Exercise both tile_m=32 (M=512, K=4096) and tile_m=16 (M=1024, K=8192).
+    for m, k in ((512, 4096), (1024, 8192)):
+        for fmt in _FORMAT_NAMES:
+            f = _FORMATS[fmt]
+            g = f["group_size"]
+            xm = (_randn((m, k), torch.bfloat16, seed=m + k) * 0.25).cuda()
+            tm = (_randn((k // g, g, g), torch.bfloat16, seed=k) * 0.2).cuda()
+            s_t = torch.tensor(f["scale_scale"], device="cuda")
+            g_t = torch.tensor(f["global_scale"], device="cuda")
+            q_g, s_g = wush_triton_ops.wush_transform_quantize_fp4(
+                xm, tm, g, fmt == "mxfp4", s_t, g_t, swizzle=True
+            )
+            q_r, s_r = wush_triton_ops.wush_transform_quantize_torch(
+                xm, tm, g, f["scale_dtype"], s_t, g_t, swizzle=True
+            )
+            assert torch.equal(_view_u8(s_g), _view_u8(s_r))
+            dq_g = wush_triton_ops.wush_dequantize_fp4_torch(
+                q_g,
+                wush_triton_ops.unswizzle_fp4_scales_torch(s_g, m, k // g),
+                g_t,
+                torch.float32,
+            )
+            dq_r = wush_triton_ops.wush_dequantize_fp4_torch(
+                q_r,
+                wush_triton_ops.unswizzle_fp4_scales_torch(s_r, m, k // g),
+                g_t,
+                torch.float32,
+            )
+            assert ((dq_g - dq_r).norm() / dq_r.norm()).item() < 1e-3
+
+
+@requires_triton
+@pytest.mark.parametrize("swizzle", [False, True])
+@pytest.mark.parametrize("m", [0, 1, 7, 16, 129])
+@pytest.mark.parametrize("transform", ["3d", "2d", None])
+@pytest.mark.parametrize("dtype", _ACT_DTYPES)
+@pytest.mark.parametrize("fmt", _FORMAT_NAMES)
+def test_triton_fused_silu_and_mul_matches_unfused(fmt, dtype, transform, m, swizzle):
+    f, t, _ = _gpu_quantize_args(fmt, transform, (max(m, 1), _K), dtype=dtype)
+    gen = torch.Generator().manual_seed(141 + m)
+    x2 = (torch.randn((m, 2 * _K), generator=gen) * 0.25).to(dtype).cuda()
+    ss = torch.tensor(f["scale_scale"], device="cuda")
+    gs = torch.tensor(f["global_scale"], device="cuda")
+
+    q_got, s_got = wush_triton_ops.wush_silu_and_mul_transform_quantize_fp4(
+        x2, t, f["group_size"], fmt == "mxfp4", ss, gs, swizzle=swizzle
+    )
+    h_ref = torch.nn.functional.silu(x2[:, :_K]) * x2[:, _K:]
+    q_ref, s_ref = wush_triton_ops.wush_transform_quantize_fp4(
+        h_ref, t, f["group_size"], fmt == "mxfp4", ss, gs, swizzle=swizzle
+    )
+    assert q_got.shape == q_ref.shape and s_got.shape == s_ref.shape
+    if m > 0:
+        assert torch.equal(q_got, q_ref)
+        assert torch.equal(_view_u8(s_got), _view_u8(s_ref))
+
+
+@requires_triton
+@pytest.mark.parametrize("with_residual", [False, True])
+@pytest.mark.parametrize("with_weight", [False, True])
+@pytest.mark.parametrize("swizzle", [False, True])
+@pytest.mark.parametrize("m", [0, 1, 16, 129])
+@pytest.mark.parametrize("dtype", _ACT_DTYPES)
+@pytest.mark.parametrize("fmt", _FORMAT_NAMES)
+def test_triton_fused_rms_norm_matches_unfused(
+    fmt, dtype, m, swizzle, with_weight, with_residual
+):
+    f, t, x = _gpu_quantize_args(fmt, "3d", (m, _K), dtype=dtype)
+    g = f["group_size"]
+    c = _K // g
+    eps = 1e-6
+    ss = torch.tensor(f["scale_scale"], device="cuda")
+    gs = torch.tensor(f["global_scale"], device="cuda")
+    w = (
+        (torch.ones(_K) + 0.1 * _randn((_K,), torch.float32, seed=151)).to(dtype).cuda()
+        if with_weight
+        else None
+    )
+
+    if with_residual:
+        res = (_randn((m, _K), dtype, seed=152) * 0.25).cuda()
+        q_got, s_got, r_got = (
+            wush_triton_ops.wush_fused_add_rms_norm_transform_quantize_fp4(
+                x, res, w, eps, t, g, fmt == "mxfp4", ss, gs, swizzle=swizzle
+            )
+        )
+        res_ref = (x.float() + res.float()).to(dtype)
+        assert r_got.shape == res_ref.shape and r_got.dtype == res_ref.dtype
+        if m > 0:
+            assert torch.equal(r_got, res_ref)
+        h_in = res_ref
+    else:
+        q_got, s_got = wush_triton_ops.wush_rms_norm_transform_quantize_fp4(
+            x, w, eps, t, g, fmt == "mxfp4", ss, gs, swizzle=swizzle
+        )
+        h_in = x
+
+    xf = h_in.float()
+    norm_ref = xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps)
+    if w is not None:
+        norm_ref = norm_ref * w.float()
+    q_ref, s_ref = wush_triton_ops.wush_transform_quantize_fp4(
+        norm_ref.to(dtype), t, g, fmt == "mxfp4", ss, gs, swizzle=swizzle
+    )
+    assert q_got.shape == q_ref.shape and s_got.shape == s_ref.shape
+    if m == 0:
+        return
+    s_got_rm = (
+        wush_triton_ops.unswizzle_fp4_scales_torch(s_got, m, c) if swizzle else s_got
+    )
+    s_ref_rm = (
+        wush_triton_ops.unswizzle_fp4_scales_torch(s_ref, m, c) if swizzle else s_ref
+    )
+    dq_got = wush_triton_ops.wush_dequantize_fp4_torch(
+        q_got, s_got_rm, gs, torch.float32
+    )
+    dq_ref = wush_triton_ops.wush_dequantize_fp4_torch(
+        q_ref, s_ref_rm, gs, torch.float32
+    )
+    cos = torch.nn.functional.cosine_similarity(
+        dq_got.flatten(), dq_ref.flatten(), dim=0
+    ).item()
+    assert cos > 0.999
+
+
+@requires_triton
+@pytest.mark.parametrize("fmt", _FORMAT_NAMES)
+def test_fused_upstream_ops_cuda_graph_and_compile(fmt):
+    """Verify fused SiLU*Mul and RMSNorm WUSH custom ops capture in CUDA Graph
+    and trace fullgraph with dynamic M."""
+    torch._dynamo.reset()
+    f = _FORMATS[fmt]
+    g = f["group_size"]
+    is_mx = fmt == "mxfp4"
+    t = _make_checkpoint(fmt, _N, torch.bfloat16, k=_GPU_K, transform="3d")[
+        "transform"
+    ].cuda()
+    w = torch.ones(_GPU_K, dtype=torch.bfloat16, device="cuda")
+    ss = torch.tensor(f["scale_scale"], device="cuda")
+    gs = torch.tensor(f["global_scale"], device="cuda")
+
+    def fn(x_in, res_in, x2_in):
+        q1, s1 = torch.ops.vllm.wush_rms_norm_transform_quantize_fp4(
+            x_in, w, 1e-6, t, g, is_mx, ss, gs, True
+        )
+        q2, s2, r2 = torch.ops.vllm.wush_fused_add_rms_norm_transform_quantize_fp4(
+            x_in, res_in, w, 1e-6, t, g, is_mx, ss, gs, True
+        )
+        q3, s3 = torch.ops.vllm.wush_silu_and_mul_transform_quantize_fp4(
+            x2_in, t, g, is_mx, ss, gs, True
+        )
+        return q1, s1, q2, s2, r2, q3, s3
+
+    compiled = torch.compile(fn, fullgraph=True, dynamic=True)
+    for m in (1, 16, 129):
+        xm = _randn((m, _GPU_K), torch.bfloat16, seed=200 + m).cuda()
+        rm = _randn((m, _GPU_K), torch.bfloat16, seed=300 + m).cuda()
+        x2m = _randn((m, 2 * _GPU_K), torch.bfloat16, seed=400 + m).cuda()
+        for a, b in zip(compiled(xm, rm, x2m), fn(xm, rm, x2m)):
+            assert torch.equal(
+                _view_u8(a) if a.element_size() == 1 else a,
+                _view_u8(b) if b.element_size() == 1 else b,
+            )
+
+    # CUDA graph capture and multi-replay
+    sx = _randn((16, _GPU_K), torch.bfloat16, seed=500).cuda()
+    sr = _randn((16, _GPU_K), torch.bfloat16, seed=501).cuda()
+    sx2 = _randn((16, 2 * _GPU_K), torch.bfloat16, seed=502).cuda()
+    fn(sx, sr, sx2)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        outs = fn(sx, sr, sx2)
+    for seed in range(2):
+        nx = _randn((16, _GPU_K), torch.bfloat16, seed=510 + seed).cuda()
+        nr = _randn((16, _GPU_K), torch.bfloat16, seed=520 + seed).cuda()
+        nx2 = _randn((16, 2 * _GPU_K), torch.bfloat16, seed=530 + seed).cuda()
+        sx.copy_(nx)
+        sr.copy_(nr)
+        sx2.copy_(nx2)
+        graph.replay()
+        for a, b in zip(outs, fn(nx, nr, nx2)):
+            assert torch.equal(
+                _view_u8(a) if a.element_size() == 1 else a,
+                _view_u8(b) if b.element_size() == 1 else b,
+            )
+
+
+@requires_triton
+@pytest.mark.parametrize("custom_ops", [["none"], ["none", "+silu_and_mul"]])
+@pytest.mark.parametrize("fmt", _FORMAT_NAMES)
+def test_wush_compilation_fusion_passes(fmt, custom_ops):
+    """Verify RMSNormQuantFusionPass and ActivationQuantFusionPass fuse
+    single-consumer WUSH layers and skip multi-shard unfused layers."""
+    from tests.compile.backend import TestBackend
+    from vllm.compilation.passes.fusion.act_quant_fusion import (
+        ActivationQuantFusionPass,
+    )
+    from vllm.compilation.passes.fusion.rms_quant_fusion import (
+        RMSNormQuantFusionPass,
+    )
+    from vllm.compilation.passes.ir.inplace_functionalization import (
+        VllmIRInplaceFunctionalizationPass,
+    )
+    from vllm.compilation.passes.utility.noop_elimination import (
+        NoOpEliminationPass,
+    )
+    from vllm.compilation.passes.utility.post_cleanup import PostCleanupPass
+    from vllm.config import (
+        CompilationConfig,
+        CompilationMode,
+        PassConfig,
+        VllmConfig,
+        set_current_vllm_config,
+    )
+    from vllm.model_executor.layers.activation import SiluAndMul
+    from vllm.model_executor.layers.layernorm import RMSNorm
+
+    torch._dynamo.reset()
+    f = _FORMATS[fmt]
+    g = f["group_size"]
+    is_mx = fmt == "mxfp4"
+    k = _GPU_K
+    dtype = torch.bfloat16
+
+    class _Block(torch.nn.Module):
+        def __init__(self, t, ss, gs):
+            super().__init__()
+            self.norm1 = RMSNorm(k, eps=1e-6)
+            self.norm2 = RMSNorm(k, eps=1e-6)
+            self.act = SiluAndMul()
+            self.register_buffer("t", t)
+            self.register_buffer("ss", ss)
+            self.register_buffer("gs", gs)
+
+        def forward(self, x, res, x2):
+            h1 = self.norm1(x)
+            q1, s1 = wush_triton_ops.wush_transform_quantize_fp4(
+                h1.reshape(-1, h1.shape[-1]), self.t, g, is_mx, self.ss, self.gs, True
+            )
+            h2, res2 = self.norm2(x, res)
+            q2, s2 = wush_triton_ops.wush_transform_quantize_fp4(
+                h2.reshape(-1, h2.shape[-1]), self.t, g, is_mx, self.ss, self.gs, True
+            )
+            h3 = self.act(x2)
+            q3, s3 = wush_triton_ops.wush_transform_quantize_fp4(
+                h3.reshape(-1, h3.shape[-1]), self.t, g, is_mx, self.ss, self.gs, True
+            )
+            return q1, s1, q2, s2, res2, q3, s3
+
+    class _UnfusedMultiShard(torch.nn.Module):
+        def __init__(self, t1, t2, ss, gs):
+            super().__init__()
+            self.norm = RMSNorm(k, eps=1e-6)
+            self.register_buffer("t1", t1)
+            self.register_buffer("t2", t2)
+            self.register_buffer("ss", ss)
+            self.register_buffer("gs", gs)
+
+        def forward(self, x, res):
+            h, res2 = self.norm(x, res)
+            q1, s1 = wush_triton_ops.wush_transform_quantize_fp4(
+                h, self.t1, g, is_mx, self.ss, self.gs, True
+            )
+            q2, s2 = wush_triton_ops.wush_transform_quantize_fp4(
+                h, self.t2, g, is_mx, self.ss, self.gs, True
+            )
+            return q1, s1, q2, s2, res2
+
+    cfg = VllmConfig(
+        compilation_config=CompilationConfig(
+            mode=CompilationMode.VLLM_COMPILE,
+            custom_ops=custom_ops,
+            backend="eager",
+            pass_config=PassConfig(
+                fuse_norm_quant=True, fuse_act_quant=True, eliminate_noops=True
+            ),
+        )
+    )
+    with (
+        set_default_torch_dtype(dtype),
+        set_current_vllm_config(cfg, check_compile=False),
+    ):
+        rms_pass = RMSNormQuantFusionPass(cfg)
+        act_pass = ActivationQuantFusionPass(cfg)
+        backend = TestBackend(
+            VllmIRInplaceFunctionalizationPass(cfg),
+            NoOpEliminationPass(cfg),
+            rms_pass,
+            act_pass,
+            PostCleanupPass(cfg),
+        )
+        t = (_randn((k // g, g, g), dtype, seed=601) * 0.2).cuda()
+        ss = torch.tensor(f["scale_scale"], device="cuda")
+        gs = torch.tensor(f["global_scale"], device="cuda")
+        mod = _Block(t, ss, gs).cuda().to(dtype)
+        x = (_randn((16, k), dtype, seed=602) * 0.25).cuda()
+        res = (_randn((16, k), dtype, seed=603) * 0.25).cuda()
+        x2 = (_randn((16, 2 * k), dtype, seed=604) * 0.25).cuda()
+
+        ref = mod(x.clone(), res.clone(), x2.clone())
+        got = torch.compile(mod, backend=backend)(x.clone(), res.clone(), x2.clone())
+        assert rms_pass.matched_count == 2
+        assert act_pass.matched_count == 1
+        assert torch.equal(got[4], ref[4])
+        assert torch.equal(got[5], ref[5])
+        assert torch.equal(_view_u8(got[6]), _view_u8(ref[6]))
+
+        # Multi-shard unfused layer shares `h` across shards -> must NOT fuse.
+        rms_pass_unfused = RMSNormQuantFusionPass(cfg)
+        backend_unfused = TestBackend(
+            VllmIRInplaceFunctionalizationPass(cfg),
+            NoOpEliminationPass(cfg),
+            rms_pass_unfused,
+            PostCleanupPass(cfg),
+        )
+        t2 = (_randn((k // g, g, g), dtype, seed=605) * 0.2).cuda()
+        unfused = _UnfusedMultiShard(t, t2, ss, gs).cuda().to(dtype)
+        torch.compile(unfused, backend=backend_unfused)(x.clone(), res.clone())
+        assert rms_pass_unfused.matched_count == 0

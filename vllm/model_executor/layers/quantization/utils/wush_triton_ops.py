@@ -68,10 +68,16 @@ _E2M1_VALUE_OF_CODE = (
     -6.0,  # noqa: E501
 )
 
-# One program owns TILE_M rows x WIDTH columns. WIDTH must be a multiple of 4*G
-# so that padded scale columns split into whole programs.
-_WIDTH = 256
-_NUM_WARPS = 4
+
+def _select_kernel_config(m: int, k: int) -> tuple[int, int, int, int]:
+    """Choose `(tile_m, width, num_warps, num_stages)` for `(m, k)`.
+
+    `width` is always a multiple of `4 * G` (128 for MXFP4, 64 for NVFP4) so
+    that padded scale columns split into whole programs. Smaller `width=128`
+    and `num_stages=2` reduce register pressure and raise SM occupancy on
+    Blackwell; `tile_m=32` halves transform reloads on prefill (`m >= 256`).
+    """
+    return (32 if m >= 256 else 16), 128, 4, 2
 
 
 @functools.cache
@@ -442,7 +448,9 @@ if HAS_TRITON:
             scale_q8 = _to_e4m3(v)
             scale_q = _from_e4m3(scale_q8, ACC)
         else:
-            scale_q8 = v.to(tl.float32).to(S_DTYPE)
+            vf = v.to(tl.float32)
+            # Clamp finite overflow to E4M3FN max (448.0) instead of NaN (0x7F).
+            scale_q8 = tl.where(vf > 448.0, 448.0, vf).to(S_DTYPE)
             scale_q = scale_q8.to(tl.float32).to(ACC)
         denom = scale_q * gs
         safe_x = tl.where(valid_row, x, 1.0)
@@ -489,9 +497,39 @@ if HAS_TRITON:
             ).to(tl.uint8)
         return _pack(_round_to_code(x).reshape(x.shape[:-1] + (x.shape[-1] // 2, 2)))
 
+    @triton.jit
+    def _rms_inv_kernel(
+        x_ptr,
+        res_ptr,
+        res_out_ptr,
+        inv_rms_ptr,
+        eps,
+        K: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        HAS_RES: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        row_off = row.to(tl.int64) * K
+        x_dtype = x_ptr.dtype.element_ty
+        sum_sq = 0.0
+        for k0 in tl.static_range(0, K, BLOCK_K):
+            col = k0 + tl.arange(0, BLOCK_K)
+            mask = col < K
+            xv = tl.load(x_ptr + row_off + col, mask=mask, other=0.0).to(tl.float32)
+            if HAS_RES:
+                rv = tl.load(res_ptr + row_off + col, mask=mask, other=0.0).to(
+                    tl.float32
+                )
+                xv = xv + rv
+                tl.store(res_out_ptr + row_off + col, xv.to(x_dtype), mask=mask)
+            sum_sq += tl.sum(xv * xv, axis=0)
+        tl.store(inv_rms_ptr + row, tl.rsqrt(sum_sq / K + eps))
+
     @triton.jit(do_not_specialize=["M"])
     def _wush_transform_quantize_kernel(
         x_ptr,
+        inv_rms_ptr,
+        w_ptr,
         t_ptr,
         q_ptr,
         s_ptr,
@@ -504,6 +542,9 @@ if HAS_TRITON:
         HAS_TRANSFORM: tl.constexpr,
         SWIZZLE_SCALE: tl.constexpr,
         HW_CVT: tl.constexpr,
+        FUSE_SILU_MUL: tl.constexpr,
+        FUSE_RMS_NORM: tl.constexpr,
+        HAS_RMS_WEIGHT: tl.constexpr,
         stride_tc,
         stride_ti,
         stride_tj,
@@ -512,6 +553,7 @@ if HAS_TRITON:
     ):
         NT: tl.constexpr = WIDTH // G
         N_COL_GROUPS: tl.constexpr = tl.cdiv(COLS_PAD, NT)
+        K: tl.constexpr = C * G
         pid = tl.program_id(0)
         pid_m = pid // N_COL_GROUPS
         pid_g = pid % N_COL_GROUPS
@@ -521,14 +563,36 @@ if HAS_TRITON:
         mask_m = rm < M
         mask_c = cc < C
         s_dtype = s_ptr.dtype.element_ty
+        x_dtype = x_ptr.dtype.element_ty
 
         if pid_m * TILE_M < M:
             col = c0 * G + tl.arange(0, WIDTH)
-            x_slab = tl.load(
-                x_ptr + rm[:, None].to(tl.int64) * (C * G) + col[None, :],
-                mask=mask_m[:, None] & (col[None, :] < C * G),
-                other=0.0,
-            )  # (TILE_M, NT * G)
+            lmask = mask_m[:, None] & (col[None, :] < K)
+            if FUSE_SILU_MUL:
+                row_off = rm[:, None].to(tl.int64) * (2 * K)
+                gate = tl.load(
+                    x_ptr + row_off + col[None, :], mask=lmask, other=0.0
+                ).to(tl.float32)
+                up = tl.load(x_ptr + row_off + K + col[None, :], mask=lmask, other=0.0)
+                x_slab = (gate * tl.sigmoid(gate)).to(x_dtype) * up
+            elif FUSE_RMS_NORM:
+                xv = tl.load(
+                    x_ptr + rm[:, None].to(tl.int64) * K + col[None, :],
+                    mask=lmask,
+                    other=0.0,
+                ).to(tl.float32)
+                inv_rms = tl.load(inv_rms_ptr + rm, mask=mask_m, other=0.0)[:, None]
+                if HAS_RMS_WEIGHT:
+                    wv = tl.load(w_ptr + col, mask=col < K, other=0.0).to(tl.float32)
+                    x_slab = (xv * inv_rms * wv[None, :]).to(x_dtype)
+                else:
+                    x_slab = (xv * inv_rms).to(x_dtype)
+            else:
+                x_slab = tl.load(
+                    x_ptr + rm[:, None].to(tl.int64) * K + col[None, :],
+                    mask=lmask,
+                    other=0.0,
+                )  # (TILE_M, NT * G)
             if HAS_TRANSFORM:
                 rg = tl.arange(0, G)
                 t = tl.load(
@@ -549,7 +613,7 @@ if HAS_TRITON:
             else:
                 y = x_slab.reshape(TILE_M, NT, G).to(tl.float32)
             # Round through the input dtype, as the two-step reference does.
-            y = y.to(x_ptr.dtype.element_ty).to(tl.float32)
+            y = y.to(x_dtype).to(tl.float32)
             gs = tl.load(gs_ptr).to(tl.float32)
             ss = tl.load(ss_ptr).to(tl.float32)
             xs, _, scale_q8 = _quant_group(
@@ -563,7 +627,7 @@ if HAS_TRITON:
             packed = _round_pack(xs, HW_CVT).reshape(TILE_M, WIDTH // 2)
             colq = c0 * (G // 2) + tl.arange(0, WIDTH // 2)
             tl.store(
-                q_ptr + rm[:, None].to(tl.int64) * (C * G // 2) + colq[None, :],
+                q_ptr + rm[:, None].to(tl.int64) * (K // 2) + colq[None, :],
                 packed,
                 mask=mask_m[:, None] & (colq[None, :] < C * (G // 2)),
             )
@@ -606,44 +670,54 @@ __all__ = [
     "wush_transform_quantize_torch",
     "pad_fp4_weight_and_scales",
     "wush_transform_quantize_fp4",
+    "wush_silu_and_mul_transform_quantize_fp4",
+    "wush_rms_norm_transform_quantize_fp4",
+    "wush_fused_add_rms_norm_transform_quantize_fp4",
 ]
 
 _SCALE_DTYPE = {True: torch.float8_e8m0fnu, False: torch.float8_e4m3fn}
 
 
-def _scale_view(scale: torch.Tensor) -> torch.Tensor:
-    # The kernel builds / decodes the fp8 scale byte with integer ops only.
-    return scale.view(
-        torch.uint8 if scale.dtype == torch.float8_e8m0fnu else torch.int8
-    )
+def _scale_view(scale: torch.Tensor, hw_fp8: bool = False) -> torch.Tensor:
+    # E8M0 always uses integer bit ops; E4M3FN uses native fp8 on SM90+ and
+    # falls back to integer ops on older GPUs without native E4M3FN support.
+    if scale.dtype == torch.float8_e8m0fnu:
+        return scale.view(torch.uint8)
+    if hw_fp8:
+        return scale
+    return scale.view(torch.int8)
 
 
 if HAS_TRITON:
 
-    def _wush_transform_quantize_fp4_op(
+    def _launch_wush_kernel(
         x: torch.Tensor,
+        k: int,
+        m: int,
         transform: torch.Tensor | None,
         group_size: int,
         is_mxfp4: bool,
         scale_scale: torch.Tensor,
         global_scale: torch.Tensor,
         swizzle: bool,
+        *,
+        fuse_silu_mul: bool = False,
+        fuse_rms_norm: bool = False,
+        inv_rms: torch.Tensor | None = None,
+        weight: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        k = x.size(-1)
         c = k // group_size
-        m = x.numel() // k
-        x = x.contiguous()
-        tile_m = 16 if m <= 16 else 32
-        n_col_groups = triton.cdiv(
-            round_up(c, 4) if swizzle else c, _WIDTH // group_size
-        )
-        rows = round_up(m, 128) if swizzle else m
         scale_dtype = _SCALE_DTYPE[is_mxfp4]
         scale_shape = (round_up(m, 128), round_up(c, 4)) if swizzle else (m, c)
         packed = torch.empty((m, k // 2), dtype=torch.uint8, device=x.device)
         scale = torch.empty(scale_shape, dtype=scale_dtype, device=x.device)
         if m == 0:
             return packed, scale
+        tile_m, width, num_warps, num_stages = _select_kernel_config(m, k)
+        n_col_groups = triton.cdiv(
+            round_up(c, 4) if swizzle else c, width // group_size
+        )
+        rows = round_up(m, 128) if swizzle else m
         if transform is None:
             t, t_strides = x, (0, 0, 0)
         elif transform.ndim == 2:
@@ -657,11 +731,14 @@ if HAS_TRITON:
         device_index = x.device.index
         if device_index is None:
             device_index = torch.cuda.current_device()
+        cc_major = _device_capability(device_index)[0]
         _wush_transform_quantize_kernel[(triton.cdiv(rows, tile_m) * n_col_groups,)](
             x,
+            inv_rms if inv_rms is not None else x,
+            weight.contiguous() if weight is not None else x,
             t,
             packed,
-            _scale_view(scale),
+            _scale_view(scale, hw_fp8=cc_major >= 9),
             _as_scalar_tensor(global_scale, x.device),
             _as_scalar_tensor(scale_scale, x.device),
             m,
@@ -670,15 +747,42 @@ if HAS_TRITON:
             COLS_PAD=round_up(c, 4) if swizzle else c,
             HAS_TRANSFORM=transform is not None,
             SWIZZLE_SCALE=swizzle,
-            HW_CVT=_device_capability(device_index)[0] >= 10,
+            HW_CVT=cc_major >= 10,
+            FUSE_SILU_MUL=fuse_silu_mul,
+            FUSE_RMS_NORM=fuse_rms_norm,
+            HAS_RMS_WEIGHT=weight is not None,
             stride_tc=t_strides[0],
             stride_ti=t_strides[1],
             stride_tj=t_strides[2],
             TILE_M=tile_m,
-            WIDTH=_WIDTH,
-            num_warps=_NUM_WARPS,
+            WIDTH=width,
+            num_warps=num_warps,
+            num_stages=num_stages,
         )
         return packed, scale
+
+    def _wush_transform_quantize_fp4_op(
+        x: torch.Tensor,
+        transform: torch.Tensor | None,
+        group_size: int,
+        is_mxfp4: bool,
+        scale_scale: torch.Tensor,
+        global_scale: torch.Tensor,
+        swizzle: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        k = x.size(-1)
+        m = x.numel() // k
+        return _launch_wush_kernel(
+            x.contiguous(),
+            k,
+            m,
+            transform,
+            group_size,
+            is_mxfp4,
+            scale_scale,
+            global_scale,
+            swizzle,
+        )
 
     def _wush_transform_quantize_fp4_fake(
         x: torch.Tensor,
@@ -703,12 +807,207 @@ if HAS_TRITON:
             scale = torch.empty((m, c), dtype=_SCALE_DTYPE[is_mxfp4], device=x.device)
         return packed, scale
 
+    def _wush_silu_and_mul_transform_quantize_fp4_op(
+        x: torch.Tensor,
+        transform: torch.Tensor | None,
+        group_size: int,
+        is_mxfp4: bool,
+        scale_scale: torch.Tensor,
+        global_scale: torch.Tensor,
+        swizzle: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        k = x.size(-1) // 2
+        m = x.numel() // (2 * k)
+        return _launch_wush_kernel(
+            x.contiguous(),
+            k,
+            m,
+            transform,
+            group_size,
+            is_mxfp4,
+            scale_scale,
+            global_scale,
+            swizzle,
+            fuse_silu_mul=True,
+        )
+
+    def _wush_silu_and_mul_transform_quantize_fp4_fake(
+        x: torch.Tensor,
+        transform: torch.Tensor | None,
+        group_size: int,
+        is_mxfp4: bool,
+        scale_scale: torch.Tensor,
+        global_scale: torch.Tensor,
+        swizzle: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        k = x.size(-1) // 2
+        c = k // group_size
+        m = x.numel() // (2 * k)
+        packed = torch.empty((m, k // 2), dtype=torch.uint8, device=x.device)
+        if swizzle:
+            scale = torch.empty(
+                (round_up(m, 128), round_up(c, 4)),
+                dtype=_SCALE_DTYPE[is_mxfp4],
+                device=x.device,
+            )
+        else:
+            scale = torch.empty((m, c), dtype=_SCALE_DTYPE[is_mxfp4], device=x.device)
+        return packed, scale
+
+    def _wush_rms_norm_transform_quantize_fp4_op(
+        x: torch.Tensor,
+        weight: torch.Tensor | None,
+        epsilon: float,
+        transform: torch.Tensor | None,
+        group_size: int,
+        is_mxfp4: bool,
+        scale_scale: torch.Tensor,
+        global_scale: torch.Tensor,
+        swizzle: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        k = x.size(-1)
+        m = x.numel() // k
+        x_c = x.contiguous()
+        inv_rms: torch.Tensor | None = None
+        if m > 0:
+            inv_rms = torch.empty((m,), dtype=torch.float32, device=x.device)
+            block_k = min(4096, triton.next_power_of_2(k))
+            _rms_inv_kernel[(m,)](
+                x_c,
+                x_c,
+                x_c,
+                inv_rms,
+                epsilon,
+                K=k,
+                BLOCK_K=block_k,
+                HAS_RES=False,
+                num_warps=4,
+            )
+        return _launch_wush_kernel(
+            x_c,
+            k,
+            m,
+            transform,
+            group_size,
+            is_mxfp4,
+            scale_scale,
+            global_scale,
+            swizzle,
+            fuse_rms_norm=True,
+            inv_rms=inv_rms,
+            weight=weight,
+        )
+
+    def _wush_rms_norm_transform_quantize_fp4_fake(
+        x: torch.Tensor,
+        weight: torch.Tensor | None,
+        epsilon: float,
+        transform: torch.Tensor | None,
+        group_size: int,
+        is_mxfp4: bool,
+        scale_scale: torch.Tensor,
+        global_scale: torch.Tensor,
+        swizzle: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return _wush_transform_quantize_fp4_fake(
+            x, transform, group_size, is_mxfp4, scale_scale, global_scale, swizzle
+        )
+
+    def _wush_fused_add_rms_norm_transform_quantize_fp4_op(
+        x: torch.Tensor,
+        residual: torch.Tensor,
+        weight: torch.Tensor | None,
+        epsilon: float,
+        transform: torch.Tensor | None,
+        group_size: int,
+        is_mxfp4: bool,
+        scale_scale: torch.Tensor,
+        global_scale: torch.Tensor,
+        swizzle: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        k = x.size(-1)
+        m = x.numel() // k
+        x_c = x.contiguous()
+        res_c = residual.contiguous()
+        res_out = torch.empty_like(res_c)
+        inv_rms: torch.Tensor | None = None
+        if m > 0:
+            inv_rms = torch.empty((m,), dtype=torch.float32, device=x.device)
+            block_k = min(4096, triton.next_power_of_2(k))
+            _rms_inv_kernel[(m,)](
+                x_c,
+                res_c,
+                res_out,
+                inv_rms,
+                epsilon,
+                K=k,
+                BLOCK_K=block_k,
+                HAS_RES=True,
+                num_warps=4,
+            )
+        packed, scale = _launch_wush_kernel(
+            res_out,
+            k,
+            m,
+            transform,
+            group_size,
+            is_mxfp4,
+            scale_scale,
+            global_scale,
+            swizzle,
+            fuse_rms_norm=True,
+            inv_rms=inv_rms,
+            weight=weight,
+        )
+        return packed, scale, res_out
+
+    def _wush_fused_add_rms_norm_transform_quantize_fp4_fake(
+        x: torch.Tensor,
+        residual: torch.Tensor,
+        weight: torch.Tensor | None,
+        epsilon: float,
+        transform: torch.Tensor | None,
+        group_size: int,
+        is_mxfp4: bool,
+        scale_scale: torch.Tensor,
+        global_scale: torch.Tensor,
+        swizzle: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        packed, scale = _wush_transform_quantize_fp4_fake(
+            x, transform, group_size, is_mxfp4, scale_scale, global_scale, swizzle
+        )
+        return packed, scale, torch.empty_like(residual)
+
     direct_register_custom_op(
         op_name="wush_transform_quantize_fp4",
         op_func=_wush_transform_quantize_fp4_op,
         fake_impl=_wush_transform_quantize_fp4_fake,
     )
+    direct_register_custom_op(
+        op_name="wush_silu_and_mul_transform_quantize_fp4",
+        op_func=_wush_silu_and_mul_transform_quantize_fp4_op,
+        fake_impl=_wush_silu_and_mul_transform_quantize_fp4_fake,
+    )
+    direct_register_custom_op(
+        op_name="wush_rms_norm_transform_quantize_fp4",
+        op_func=_wush_rms_norm_transform_quantize_fp4_op,
+        fake_impl=_wush_rms_norm_transform_quantize_fp4_fake,
+    )
+    direct_register_custom_op(
+        op_name="wush_fused_add_rms_norm_transform_quantize_fp4",
+        op_func=_wush_fused_add_rms_norm_transform_quantize_fp4_op,
+        fake_impl=_wush_fused_add_rms_norm_transform_quantize_fp4_fake,
+    )
     _wush_transform_quantize_fp4_cuda = torch.ops.vllm.wush_transform_quantize_fp4
+    _wush_silu_and_mul_transform_quantize_fp4_cuda = (
+        torch.ops.vllm.wush_silu_and_mul_transform_quantize_fp4
+    )
+    _wush_rms_norm_transform_quantize_fp4_cuda = (
+        torch.ops.vllm.wush_rms_norm_transform_quantize_fp4
+    )
+    _wush_fused_add_rms_norm_transform_quantize_fp4_cuda = (
+        torch.ops.vllm.wush_fused_add_rms_norm_transform_quantize_fp4
+    )
 
 
 def wush_transform_quantize_fp4(
@@ -763,3 +1062,189 @@ def wush_transform_quantize_fp4(
     if not swizzle:
         scale = scale.reshape(-1, scale.size(-1))
     return packed, scale
+
+
+def wush_silu_and_mul_transform_quantize_fp4(
+    x: torch.Tensor,
+    transform: torch.Tensor | None,
+    group_size: int,
+    is_mxfp4: bool,
+    scale_scale: torch.Tensor,
+    global_scale: torch.Tensor,
+    swizzle: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused `SiLU(x[..., :K]) * x[..., K:]` + WUSH block transform + FP4 quant.
+
+    Eliminates the `(M, K)` intermediate bf16/fp16 activation buffer between
+    SwiGLU activation and the WUSH `down_proj` input quantizer.
+
+    Args:
+        x: `(..., 2 * K)` concatenated `[gate, up]` activations.
+        transform: `(K // G, G, G)`, `(G, G)` or `None`.
+        group_size: 32 for MXFP4, 16 for NVFP4.
+        is_mxfp4: use E8M0 scales (MXFP4) rather than E4M3 (NVFP4).
+        scale_scale: clipping factor, a 0-d / 1-element fp32 tensor.
+        global_scale: global scale, a 0-d / 1-element fp32 tensor.
+        swizzle: write the scales in the 128x4 layout.
+
+    Returns:
+        `(packed_u8, scale)` with the same layout as
+        `wush_transform_quantize_fp4`.
+
+    """
+    k = x.size(-1) // 2
+    c = k // group_size
+    if x.numel() == 0:
+        scale_shape = (0, round_up(c, 4)) if swizzle else (0, c)
+        return (
+            torch.empty((0, k // 2), dtype=torch.uint8, device=x.device),
+            torch.empty(scale_shape, dtype=_SCALE_DTYPE[is_mxfp4], device=x.device),
+        )
+    if HAS_TRITON and x.is_cuda:
+        return _wush_silu_and_mul_transform_quantize_fp4_cuda(
+            x, transform, group_size, is_mxfp4, scale_scale, global_scale, swizzle
+        )
+    h = F.silu(x[..., :k]) * x[..., k:]
+    return wush_transform_quantize_fp4(
+        h, transform, group_size, is_mxfp4, scale_scale, global_scale, swizzle
+    )
+
+
+def wush_rms_norm_transform_quantize_fp4(
+    x: torch.Tensor,
+    weight: torch.Tensor | None,
+    epsilon: float,
+    transform: torch.Tensor | None,
+    group_size: int,
+    is_mxfp4: bool,
+    scale_scale: torch.Tensor,
+    global_scale: torch.Tensor,
+    swizzle: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused RMSNorm + WUSH block transform + FP4 quantization.
+
+    Eliminates the `(M, K)` normalized activation buffer between RMSNorm and
+    WUSH input quantization by computing only per-row `inv_rms` (`(M,)`) before
+    the 2D-parallel fused normalize + transform + quantize launch.
+
+    Args:
+        x: `(..., K)` input activations.
+        weight: optional `(K,)` RMSNorm scale weight.
+        epsilon: RMSNorm numerical stability constant.
+        transform: `(K // G, G, G)`, `(G, G)` or `None`.
+        group_size: 32 for MXFP4, 16 for NVFP4.
+        is_mxfp4: use E8M0 scales (MXFP4) rather than E4M3 (NVFP4).
+        scale_scale: clipping factor, a 0-d / 1-element fp32 tensor.
+        global_scale: global scale, a 0-d / 1-element fp32 tensor.
+        swizzle: write the scales in the 128x4 layout.
+
+    Returns:
+        `(packed_u8, scale)` with the same layout as
+        `wush_transform_quantize_fp4`.
+
+    """
+    k = x.size(-1)
+    c = k // group_size
+    if x.numel() == 0:
+        scale_shape = (0, round_up(c, 4)) if swizzle else (0, c)
+        return (
+            torch.empty((0, k // 2), dtype=torch.uint8, device=x.device),
+            torch.empty(scale_shape, dtype=_SCALE_DTYPE[is_mxfp4], device=x.device),
+        )
+    if HAS_TRITON and x.is_cuda:
+        return _wush_rms_norm_transform_quantize_fp4_cuda(
+            x,
+            weight,
+            epsilon,
+            transform,
+            group_size,
+            is_mxfp4,
+            scale_scale,
+            global_scale,
+            swizzle,
+        )
+    xf = x.to(torch.float32)
+    h = xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + epsilon)
+    if weight is not None:
+        h = h * weight.to(torch.float32)
+    return wush_transform_quantize_fp4(
+        h.to(x.dtype),
+        transform,
+        group_size,
+        is_mxfp4,
+        scale_scale,
+        global_scale,
+        swizzle,
+    )
+
+
+def wush_fused_add_rms_norm_transform_quantize_fp4(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor | None,
+    epsilon: float,
+    transform: torch.Tensor | None,
+    group_size: int,
+    is_mxfp4: bool,
+    scale_scale: torch.Tensor,
+    global_scale: torch.Tensor,
+    swizzle: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fused residual add + RMSNorm + WUSH block transform + FP4 quantization.
+
+    Eliminates the `(M, K)` normalized activation buffer while returning the
+    updated residual `(x + residual).to(x.dtype)`.
+
+    Args:
+        x: `(..., K)` input activations.
+        residual: `(..., K)` residual tensor.
+        weight: optional `(K,)` RMSNorm scale weight.
+        epsilon: RMSNorm numerical stability constant.
+        transform: `(K // G, G, G)`, `(G, G)` or `None`.
+        group_size: 32 for MXFP4, 16 for NVFP4.
+        is_mxfp4: use E8M0 scales (MXFP4) rather than E4M3 (NVFP4).
+        scale_scale: clipping factor, a 0-d / 1-element fp32 tensor.
+        global_scale: global scale, a 0-d / 1-element fp32 tensor.
+        swizzle: write the scales in the 128x4 layout.
+
+    Returns:
+        `(packed_u8, scale, updated_residual)` where `packed_u8` and `scale`
+        match `wush_transform_quantize_fp4` and `updated_residual` has
+        `residual.shape` and `residual.dtype`.
+
+    """
+    k = x.size(-1)
+    c = k // group_size
+    if x.numel() == 0:
+        scale_shape = (0, round_up(c, 4)) if swizzle else (0, c)
+        return (
+            torch.empty((0, k // 2), dtype=torch.uint8, device=x.device),
+            torch.empty(scale_shape, dtype=_SCALE_DTYPE[is_mxfp4], device=x.device),
+            torch.empty_like(residual),
+        )
+    if HAS_TRITON and x.is_cuda:
+        return _wush_fused_add_rms_norm_transform_quantize_fp4_cuda(
+            x,
+            residual,
+            weight,
+            epsilon,
+            transform,
+            group_size,
+            is_mxfp4,
+            scale_scale,
+            global_scale,
+            swizzle,
+        )
+    res_out = (x.to(torch.float32) + residual.to(torch.float32)).to(x.dtype)
+    packed, scale = wush_rms_norm_transform_quantize_fp4(
+        res_out,
+        weight,
+        epsilon,
+        transform,
+        group_size,
+        is_mxfp4,
+        scale_scale,
+        global_scale,
+        swizzle,
+    )
+    return packed, scale, res_out

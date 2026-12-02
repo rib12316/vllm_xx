@@ -12,6 +12,9 @@ from torch._ops import OpOverload
 import vllm.ir.ops
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.logger import init_logger
+from vllm.model_executor.layers.quantization.utils import (
+    wush_triton_ops as _wush_triton_ops,  # noqa: F401
+)
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     GroupShape,
     QuantKey,
@@ -769,6 +772,256 @@ class FusedAddRMSNormNvfp4QuantPattern:
         )
 
 
+class FusedAddRMSNormWushQuantPattern:
+    """Fuse add-RMSNorm with WUSH block transform and FP4 quantization."""
+
+    def __init__(
+        self,
+        epsilon: float,
+        group_size: int,
+        is_mxfp4: bool,
+        swizzle: bool,
+        has_transform: bool,
+    ) -> None:
+        self.epsilon = epsilon
+        self.group_size = group_size
+        self.is_mxfp4 = is_mxfp4
+        self.swizzle = swizzle
+        self.has_transform = has_transform
+
+    def register(self, pm_pass: PatternMatcherPass) -> None:
+        if self.has_transform:
+
+            def pattern(
+                input: torch.Tensor,
+                weight: torch.Tensor,
+                residual: torch.Tensor,
+                transform: torch.Tensor,
+                scale_scale: torch.Tensor,
+                global_scale: torch.Tensor,
+            ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+                result_rms, updated_residual = vllm.ir.ops.fused_add_rms_norm(
+                    input, residual, weight, self.epsilon
+                )
+                packed, scale = torch.ops.vllm.wush_transform_quantize_fp4(
+                    result_rms,
+                    transform,
+                    self.group_size,
+                    self.is_mxfp4,
+                    scale_scale,
+                    global_scale,
+                    self.swizzle,
+                )
+                return packed, scale, updated_residual
+
+            def replacement(
+                input: torch.Tensor,
+                weight: torch.Tensor,
+                residual: torch.Tensor,
+                transform: torch.Tensor,
+                scale_scale: torch.Tensor,
+                global_scale: torch.Tensor,
+            ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+                return torch.ops.vllm.wush_fused_add_rms_norm_transform_quantize_fp4(
+                    input,
+                    residual,
+                    weight,
+                    self.epsilon,
+                    transform,
+                    self.group_size,
+                    self.is_mxfp4,
+                    scale_scale,
+                    global_scale,
+                    self.swizzle,
+                )
+
+            inputs = [
+                empty_bf16(5, self.group_size),
+                empty_bf16(self.group_size),
+                empty_bf16(5, self.group_size),
+                empty_bf16(1, self.group_size, self.group_size),
+                empty_fp32(()),
+                empty_fp32(()),
+            ]
+        else:
+
+            def pattern(
+                input: torch.Tensor,
+                weight: torch.Tensor,
+                residual: torch.Tensor,
+                scale_scale: torch.Tensor,
+                global_scale: torch.Tensor,
+            ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+                result_rms, updated_residual = vllm.ir.ops.fused_add_rms_norm(
+                    input, residual, weight, self.epsilon
+                )
+                packed, scale = torch.ops.vllm.wush_transform_quantize_fp4(
+                    result_rms,
+                    None,
+                    self.group_size,
+                    self.is_mxfp4,
+                    scale_scale,
+                    global_scale,
+                    self.swizzle,
+                )
+                return packed, scale, updated_residual
+
+            def replacement(
+                input: torch.Tensor,
+                weight: torch.Tensor,
+                residual: torch.Tensor,
+                scale_scale: torch.Tensor,
+                global_scale: torch.Tensor,
+            ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+                return torch.ops.vllm.wush_fused_add_rms_norm_transform_quantize_fp4(
+                    input,
+                    residual,
+                    weight,
+                    self.epsilon,
+                    None,
+                    self.group_size,
+                    self.is_mxfp4,
+                    scale_scale,
+                    global_scale,
+                    self.swizzle,
+                )
+
+            inputs = [
+                empty_bf16(5, self.group_size),
+                empty_bf16(self.group_size),
+                empty_bf16(5, self.group_size),
+                empty_fp32(()),
+                empty_fp32(()),
+            ]
+
+        pm.register_replacement(
+            pattern,
+            replacement,
+            inputs,
+            pm.fwd_only,
+            pm_pass,
+            extra_check=_rms_input_weight_dtype_match,
+        )
+
+
+class RMSNormWushQuantPattern:
+    """Fuse RMSNorm with WUSH block transform and FP4 quantization."""
+
+    def __init__(
+        self,
+        epsilon: float,
+        group_size: int,
+        is_mxfp4: bool,
+        swizzle: bool,
+        has_transform: bool,
+    ) -> None:
+        self.epsilon = epsilon
+        self.group_size = group_size
+        self.is_mxfp4 = is_mxfp4
+        self.swizzle = swizzle
+        self.has_transform = has_transform
+
+    def register(self, pm_pass: PatternMatcherPass) -> None:
+        if self.has_transform:
+
+            def pattern(
+                input: torch.Tensor,
+                weight: torch.Tensor,
+                transform: torch.Tensor,
+                scale_scale: torch.Tensor,
+                global_scale: torch.Tensor,
+            ) -> tuple[torch.Tensor, torch.Tensor]:
+                result_rms = vllm.ir.ops.rms_norm(input, weight, self.epsilon)
+                return torch.ops.vllm.wush_transform_quantize_fp4(
+                    result_rms,
+                    transform,
+                    self.group_size,
+                    self.is_mxfp4,
+                    scale_scale,
+                    global_scale,
+                    self.swizzle,
+                )
+
+            def replacement(
+                input: torch.Tensor,
+                weight: torch.Tensor,
+                transform: torch.Tensor,
+                scale_scale: torch.Tensor,
+                global_scale: torch.Tensor,
+            ) -> tuple[torch.Tensor, torch.Tensor]:
+                return torch.ops.vllm.wush_rms_norm_transform_quantize_fp4(
+                    input,
+                    weight,
+                    self.epsilon,
+                    transform,
+                    self.group_size,
+                    self.is_mxfp4,
+                    scale_scale,
+                    global_scale,
+                    self.swizzle,
+                )
+
+            inputs = [
+                empty_bf16(5, self.group_size),
+                empty_bf16(self.group_size),
+                empty_bf16(1, self.group_size, self.group_size),
+                empty_fp32(()),
+                empty_fp32(()),
+            ]
+        else:
+
+            def pattern(
+                input: torch.Tensor,
+                weight: torch.Tensor,
+                scale_scale: torch.Tensor,
+                global_scale: torch.Tensor,
+            ) -> tuple[torch.Tensor, torch.Tensor]:
+                result_rms = vllm.ir.ops.rms_norm(input, weight, self.epsilon)
+                return torch.ops.vllm.wush_transform_quantize_fp4(
+                    result_rms,
+                    None,
+                    self.group_size,
+                    self.is_mxfp4,
+                    scale_scale,
+                    global_scale,
+                    self.swizzle,
+                )
+
+            def replacement(
+                input: torch.Tensor,
+                weight: torch.Tensor,
+                scale_scale: torch.Tensor,
+                global_scale: torch.Tensor,
+            ) -> tuple[torch.Tensor, torch.Tensor]:
+                return torch.ops.vllm.wush_rms_norm_transform_quantize_fp4(
+                    input,
+                    weight,
+                    self.epsilon,
+                    None,
+                    self.group_size,
+                    self.is_mxfp4,
+                    scale_scale,
+                    global_scale,
+                    self.swizzle,
+                )
+
+            inputs = [
+                empty_bf16(5, self.group_size),
+                empty_bf16(self.group_size),
+                empty_fp32(()),
+                empty_fp32(()),
+            ]
+
+        pm.register_replacement(
+            pattern,
+            replacement,
+            inputs,
+            pm.fwd_only,
+            pm_pass,
+            extra_check=_rms_input_weight_dtype_match,
+        )
+
+
 class RMSNormQuantFusionPass(VllmPatternMatcherPass):
     """This pass fuses rms_norm & quant custom ops into a fused rms_norm_quant op.
     It also supports fused_add_rms_norm.
@@ -792,6 +1045,27 @@ class RMSNormQuantFusionPass(VllmPatternMatcherPass):
                     FusedAddRMSNormNvfp4QuantPattern(
                         epsilon, is_sf_swizzled_layout
                     ).register(self.patterns)
+
+            if current_platform.is_cuda() and hasattr(
+                torch.ops.vllm, "wush_fused_add_rms_norm_transform_quantize_fp4"
+            ):
+                for group_size, is_mxfp4 in ((32, True), (16, False)):
+                    for swizzle in (True, False):
+                        for has_transform in (True, False):
+                            FusedAddRMSNormWushQuantPattern(
+                                epsilon,
+                                group_size,
+                                is_mxfp4,
+                                swizzle,
+                                has_transform,
+                            ).register(self.patterns)
+                            RMSNormWushQuantPattern(
+                                epsilon,
+                                group_size,
+                                is_mxfp4,
+                                swizzle,
+                                has_transform,
+                            ).register(self.patterns)
 
             # Fuse fused_add_rms_norm + static fp8 quant
             FusedAddRMSNormStaticQuantPattern(epsilon, FP8_DTYPE).register(
@@ -852,4 +1126,6 @@ class RMSNormQuantFusionPass(VllmPatternMatcherPass):
             FusedAddRMSNormDynamicQuantPattern,
             FusedAddRMSNormGroupQuantPattern,
             FusedAddRMSNormNvfp4QuantPattern,
+            FusedAddRMSNormWushQuantPattern,
+            RMSNormWushQuantPattern,
         )
