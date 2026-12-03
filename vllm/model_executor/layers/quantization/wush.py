@@ -241,13 +241,39 @@ class WushConfig(QuantizationConfig):
     def get_quant_method(
         self, layer: torch.nn.Module, prefix: str
     ) -> "QuantizeMethodBase | None":
+        from vllm.model_executor.layers.fused_moe.routed_experts import (
+            RoutedExperts,
+        )
+        from vllm.model_executor.layers.fused_moe.router.gate_linear import (
+            GateLinear,
+        )
+        from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
+            UnquantizedFusedMoEMethod,
+        )
+
+        def skipped() -> bool:
+            return bool(self.ignored_layers) and is_layer_skipped(
+                prefix=prefix,
+                ignored_layers=self.ignored_layers,
+                fused_mapping=self.packed_modules_mapping,
+            )
+
+        # `GateLinear` subclasses `LinearBase`, so routers are handled first.
+        if isinstance(layer, GateLinear) or prefix.endswith(
+            (".gate", ".router", ".shared_expert_gate")
+        ):
+            return UnquantizedLinearMethod()
+        if isinstance(layer, RoutedExperts):
+            if skipped():
+                return UnquantizedFusedMoEMethod(layer.moe_config)
+            from vllm.model_executor.layers.quantization.wush_moe import (
+                WushFusedMoEMethod,
+            )
+
+            return WushFusedMoEMethod(self, layer.moe_config)
         if not isinstance(layer, LinearBase):
             return None
-        if self.ignored_layers and is_layer_skipped(
-            prefix=prefix,
-            ignored_layers=self.ignored_layers,
-            fused_mapping=self.packed_modules_mapping,
-        ):
+        if skipped():
             return UnquantizedLinearMethod()
         return WushLinearMethod(self)
 

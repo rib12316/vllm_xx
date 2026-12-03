@@ -1147,6 +1147,19 @@ class RoutedExperts(PluggableLayer):
                             self.layer_name,
                         )
                         yield param_name
+            if not matched and expert_name.startswith(("w13_", "w2_")):
+                param = getattr(self, expert_name, None)
+                if param is not None and getattr(param, "_wush_direct_fused", False):
+                    shard_id = "w13" if expert_name.startswith("w13_") else "w2"
+                    if param.weight_loader(
+                        param=param,
+                        loaded_weight=loaded_weight,
+                        weight_name=qual_name,
+                        shard_id=shard_id,
+                        expert_id=-1,
+                        return_success=True,
+                    ):
+                        yield expert_name
 
     def get_expert_mapping(
         self,
