@@ -189,7 +189,9 @@ def wush_moe_gather_fp4_and_swizzle_torch(
         src = a_map[start:end].to(torch.int64)
         ok = (src >= 0) & (src < packed_u8.size(0))
         out_q[start:end][ok] = packed_u8[src[ok]]
-        scales = torch.zeros((end - start, rows_u8.size(1)), dtype=torch.uint8)
+        scales = torch.zeros(
+            (end - start, rows_u8.size(1)), dtype=torch.uint8, device=packed_q.device
+        )
         scales[ok] = rows_u8[src[ok]]
         sf = blockscale_offsets[e].item()
         out_scales[sf : sf + round_up(end - start, 128)] = swizzle_fp4_scales_torch(
@@ -294,10 +296,6 @@ def _grouped_quantize_torch(
     per_expert_t = transform is not None and _is_per_expert_transform(
         transform, num_experts, width, group_size
     )
-    t_e = None
-    if per_expert_t and transform.ndim == 4:
-        # `(E, C, G, G)` keeps its block axis; `(E, 1, G, G)` drops it.
-        t_e = transform[:, 0] if transform.size(1) == 1 else transform
     for e in range(num_experts):
         start, end = expert_offsets[e].item(), expert_offsets[e + 1].item()
         if start == end:
@@ -311,9 +309,14 @@ def _grouped_quantize_torch(
             if alpha1 is not None:
                 up = (up.to(torch.float32) * _pick_per_expert(alpha1, e)).to(rows.dtype)
             x = (F.silu(gate).to(rows.dtype)) * up
+        # `(E, C, G, G)` keeps its block axis; `(E, 1, G, G)` and `(E, G, G)`
+        # are one matrix per expert.
+        t_e = transform[e] if per_expert_t else transform
+        if t_e is not None and t_e.ndim == 3 and t_e.size(0) == 1:
+            t_e = t_e[0]
         packed, scale = wush_transform_quantize_torch(
             x,
-            transform[e] if t_e is not None else transform,
+            t_e,
             group_size,
             scale_dtype,
             _pick_per_expert(scale_scale, e),
@@ -405,12 +408,12 @@ if HAS_TRITON:
 
     @triton.jit
     def _locate_expert(bo_ptr, eo_ptr, sf_m0, E: tl.constexpr, STEPS: tl.constexpr):
-        # `(sf_base, start, count)` of the expert owning scale row `sf_m0`.
+        # `(expert, sf_base, start, count)` of the expert owning scale row `sf_m0`.
         e1 = _expert_of_row(bo_ptr, sf_m0, E, STEPS)
         start = tl.load(eo_ptr + e1)
-        return tl.load(bo_ptr + e1), start, tl.load(eo_ptr + e1 + 1) - start
+        return e1, tl.load(bo_ptr + e1), start, tl.load(eo_ptr + e1 + 1) - start
 
-    @triton.jit(do_not_specialize=["M"])
+    @triton.jit(do_not_specialize=["M", "N_SRC"])
     def _gather_swizzle_kernel(
         q_ptr,
         s_ptr,
@@ -420,6 +423,7 @@ if HAS_TRITON:
         eo_ptr,
         bo_ptr,
         M,
+        N_SRC,
         K_HALF: tl.constexpr,
         G: tl.constexpr,
         C: tl.constexpr,
@@ -434,29 +438,34 @@ if HAS_TRITON:
         pid = tl.program_id(0)
         sf_m0 = (pid // N_COL_GROUPS) * TILE_M
         c0 = (pid % N_COL_GROUPS) * CHUNK
-        sf_base, start, cnt = _locate_expert(bo_ptr, eo_ptr, sf_m0, E, STEPS)
+        _, sf_base, start, cnt = _locate_expert(bo_ptr, eo_ptr, sf_m0, E, STEPS)
         sf_base = tl.max(sf_base, axis=0)
         start = tl.max(start, axis=0)
         cnt = tl.max(cnt, axis=0)
+        total = tl.load(eo_ptr + E)
         local_r = sf_m0 - sf_base + tl.arange(0, TILE_M)
         valid_row = local_r < cnt
-        perm_r = tl.where(valid_row, start + local_r, 0)
+        row = start + local_r
+        perm_r = tl.where(valid_row, row, 0)
         src = tl.load(amap_ptr + perm_r, mask=valid_row, other=-1)
-        ok = valid_row[:, None] & (src >= 0)[:, None] & (src < M)[:, None]
+        # Rows after the last expert and dropped routes are zeroed, not skipped.
+        out_row = valid_row | ((row >= total) & (row < M))
+        ok = out_row[:, None] & (src >= 0)[:, None] & (src < N_SRC)[:, None]
+        out_r = tl.where(out_row, row, 0).to(tl.int64)[:, None]
         src64 = src.to(tl.int64)[:, None]
 
         q_off = c0 + tl.arange(0, CHUNK)
         q_mask = ok & (q_off < K_HALF)[None, :]
         q = tl.load(q_ptr + src64 * K_HALF + q_off[None, :], mask=q_mask, other=0)
         tl.store(
-            oq_ptr + perm_r.to(tl.int64)[:, None] * K_HALF + q_off[None, :],
-            q,
-            mask=q_mask,
+            oq_ptr + out_r * K_HALF + q_off[None, :],
+            tl.where(ok, q, 0),
+            mask=out_row[:, None] & (q_off < K_HALF)[None, :],
         )
-        cc = c0 * (2 // G) + tl.arange(0, NT)
+        cc = (c0 * 2) // G + tl.arange(0, NT)
         s_mask = ok & (cc < C)[None, :]
         s = tl.load(s_ptr + src64 * C + cc[None, :], mask=s_mask, other=0)
-        s = tl.where(valid_row[:, None] & (src >= 0)[:, None], s, 0)
+        s = tl.where(out_row[:, None] & (src >= 0)[:, None], s, 0)
         tl.store(
             os_ptr
             + sf_base * COLS_PAD
@@ -506,9 +515,13 @@ if HAS_TRITON:
         sf_base = tl.load(bo_ptr + e1)
         start = tl.load(eo_ptr + e1)
         cnt = tl.load(eo_ptr + e1 + 1) - start
+        total = tl.load(eo_ptr + E)
         local_r = sf_m0 - sf_base + tl.arange(0, TILE_M)
         valid_row = local_r < cnt
-        perm_r = tl.where(valid_row, start + local_r, 0)
+        row = start + local_r
+        # Rows after the last expert are outside every range: zero them.
+        out_row = valid_row | ((row >= total) & (row < M))
+        perm_r = tl.where(out_row, row, 0)
         cc = c0 + tl.arange(0, NT)
         mask_c = cc < C
         s_dtype = s_ptr.dtype.element_ty
@@ -562,11 +575,11 @@ if HAS_TRITON:
         colq = c0 * (G // 2) + tl.arange(0, WIDTH // 2)
         tl.store(
             q_ptr + perm_r.to(tl.int64)[:, None] * (K // 2) + colq[None, :],
-            packed,
-            mask=valid_row[:, None] & (colq[None, :] < K // 2),
+            tl.where(valid_row[:, None], packed, 0),
+            mask=out_row[:, None] & (colq[None, :] < K // 2),
         )
         scale_out = tl.where(
-            valid_row[:, None],
+            valid_row[:, None] & mask_c[None, :],
             scale_q8.reshape(TILE_M, NT),
             tl.zeros((TILE_M, NT), dtype=s_dtype),
         )
@@ -715,6 +728,7 @@ if HAS_TRITON:
             expert_offsets,
             blockscale_offsets,
             m_perm,
+            packed_q.size(0),
             K_HALF=k_half,
             G=2 * k_half // c,
             C=c,
@@ -729,7 +743,11 @@ if HAS_TRITON:
         return out_q, out_scales
 
     def _gather_fake(
-        packed_q, row_scales, a_map, expert_offsets, blockscale_offsets
+        packed_q: torch.Tensor,
+        row_scales: torch.Tensor,
+        a_map: torch.Tensor,
+        expert_offsets: torch.Tensor,
+        blockscale_offsets: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         max_sf = compute_max_sf_rows(a_map.numel(), expert_offsets.numel() - 1)
         return (
@@ -745,22 +763,28 @@ if HAS_TRITON:
             ),
         )
 
-    def _grouped_quantize_fake(silu_mul: bool, x, group_size, is_mxfp4, expert_offsets):
+    def _grouped_quantize_fake(
+        silu_mul: bool,
+        x: torch.Tensor,
+        group_size: int,
+        is_mxfp4: bool,
+        expert_offsets: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         width = x.size(1) // (2 if silu_mul else 1)
         return _grouped_outputs(
             x.size(0), width, group_size, expert_offsets.numel() - 1, is_mxfp4, x.device
         )
 
     def _grouped_op(
-        x,
-        transform,
-        expert_offsets,
-        blockscale_offsets,
-        group_size,
-        is_mxfp4,
-        scale_scale,
-        global_scale,
-    ):
+        x: torch.Tensor,
+        transform: torch.Tensor | None,
+        expert_offsets: torch.Tensor,
+        blockscale_offsets: torch.Tensor,
+        group_size: int,
+        is_mxfp4: bool,
+        scale_scale: torch.Tensor,
+        global_scale: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         return _launch_grouped_quantize(
             x,
             transform,
@@ -775,28 +799,28 @@ if HAS_TRITON:
         )
 
     def _grouped_fake(
-        x,
-        transform,
-        expert_offsets,
-        blockscale_offsets,
-        group_size,
-        is_mxfp4,
-        scale_scale,
-        global_scale,
-    ):
+        x: torch.Tensor,
+        transform: torch.Tensor | None,
+        expert_offsets: torch.Tensor,
+        blockscale_offsets: torch.Tensor,
+        group_size: int,
+        is_mxfp4: bool,
+        scale_scale: torch.Tensor,
+        global_scale: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         return _grouped_quantize_fake(False, x, group_size, is_mxfp4, expert_offsets)
 
     def _silu_mul_op(
-        c1,
-        transform,
-        expert_offsets,
-        blockscale_offsets,
-        group_size,
-        is_mxfp4,
-        scale_scale,
-        global_scale,
-        alpha1,
-    ):
+        c1: torch.Tensor,
+        transform: torch.Tensor | None,
+        expert_offsets: torch.Tensor,
+        blockscale_offsets: torch.Tensor,
+        group_size: int,
+        is_mxfp4: bool,
+        scale_scale: torch.Tensor,
+        global_scale: torch.Tensor,
+        alpha1: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         return _launch_grouped_quantize(
             c1,
             transform,
@@ -811,16 +835,16 @@ if HAS_TRITON:
         )
 
     def _silu_mul_fake(
-        c1,
-        transform,
-        expert_offsets,
-        blockscale_offsets,
-        group_size,
-        is_mxfp4,
-        scale_scale,
-        global_scale,
-        alpha1,
-    ):
+        c1: torch.Tensor,
+        transform: torch.Tensor | None,
+        expert_offsets: torch.Tensor,
+        blockscale_offsets: torch.Tensor,
+        group_size: int,
+        is_mxfp4: bool,
+        scale_scale: torch.Tensor,
+        global_scale: torch.Tensor,
+        alpha1: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         return _grouped_quantize_fake(True, c1, group_size, is_mxfp4, expert_offsets)
 
     direct_register_custom_op(
@@ -995,18 +1019,18 @@ if HAS_TRITON:
         BK: tl.constexpr,
     ):
         pid = tl.program_id(0)
-        e1, sf_base, start, cnt = _locate_expert(
-            bo_ptr, eo_ptr, (pid // N_COL_GROUPS) * BM, E, STEPS
-        )
+        sf_m0 = (pid // N_COL_GROUPS) * BM
+        e1, sf_base, start, cnt = _locate_expert(bo_ptr, eo_ptr, sf_m0, E, STEPS)
         sf_base = tl.max(sf_base, axis=0)
         start = tl.max(start, axis=0)
         cnt = tl.max(cnt, axis=0)
         if cnt == 0:
             return
         e64 = tl.max(e1, axis=0).to(tl.int64)
-        m = tl.arange(0, BM)
-        valid_row = m < cnt
-        rows64 = (start + m).to(tl.int64)[:, None]
+        # Rows of this tile inside the expert's swizzled scale block.
+        local_r = sf_m0 - sf_base + tl.arange(0, BM)
+        valid_row = local_r < cnt
+        rows64 = (start + local_r).to(tl.int64)[:, None]
         n = (pid % N_COL_GROUPS) * BN + tl.arange(0, BN)
         n_ok = (n < N)[None, :]
         acc = tl.zeros((BM, BN), dtype=tl.float32)
@@ -1022,7 +1046,7 @@ if HAS_TRITON:
             a_scale = tl.load(
                 as_ptr
                 + sf_base * COLS_PAD
-                + _swizzle_idx(m[:, None], g[None, :], COLS_PAD),
+                + _swizzle_idx(local_r[:, None], g[None, :], COLS_PAD),
                 valid_row[:, None],
                 other=0,
             )
@@ -1034,11 +1058,12 @@ if HAS_TRITON:
                 n_ok,
                 other=0,
             )
+            # `tl.dot_scaled` takes the rhs scales untransposed, `(BN, BK // 32)`.
             w_scale = tl.load(
                 bs_ptr
                 + e64 * stride_bse
-                + _swizzle_idx(n[None, :], g[:, None], COLS_PAD),
-                n_ok,
+                + _swizzle_idx(n[:, None], g[None, :], COLS_PAD),
+                n_ok.trans(),
                 other=0,
             )
             acc = tl.dot_scaled(a, a_scale, "e2m1", w, w_scale, "e2m1", acc)

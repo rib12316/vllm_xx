@@ -24,6 +24,7 @@ from vllm.model_executor.layers.quantization.wush import (
     WushConfig,
     WushLinearMethod,
     _backend_available,
+    _shard_rank,
 )
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON
@@ -137,16 +138,26 @@ def _ref_block_transform(x: torch.Tensor, transform: torch.Tensor) -> torch.Tens
     return y.flatten(start_dim=-2).to(x.dtype)
 
 
-def _ref_quant_dequant(
+def _ref_quant_codes(
     x: torch.Tensor,
     group_size: int,
     scale_dtype: torch.dtype,
     scale_scale: float,
     global_scale: float,
-) -> torch.Tensor:
-    """Per-group absmax FP4 quantize + dequantize, round to nearest even."""
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per-group absmax FP4 quantization, round to nearest even.
+
+    Returns:
+        `(code, scale)`: the E2M1 value and the fp32 decoded storage scale,
+        both `(..., K // G, 1)`.
+
+    """
     groups = x.float().unflatten(-1, (-1, group_size))
     info = torch.finfo(scale_dtype)
+    # fp32 scalars, as the kernels and the native reference hold them: a
+    # double product lands on the other side of fp32 scale rounding ties.
+    scale_scale = torch.tensor(scale_scale, dtype=torch.float32)
+    global_scale = torch.tensor(global_scale, dtype=torch.float32)
     scale = groups.abs().amax(dim=-1, keepdim=True) / (scale_scale * global_scale)
     scale = scale.clamp(min=info.min, max=info.max).to(scale_dtype).float()
     q = groups / (scale * global_scale)
@@ -156,7 +167,21 @@ def _ref_quant_dequant(
     even_tied = tied & _EVEN_CODE
     winner = torch.where(even_tied.any(dim=-1, keepdim=True), even_tied, tied)
     idx = winner.to(torch.int64).argmax(dim=-1)
-    return (values[idx] * (scale * global_scale)).flatten(start_dim=-2)
+    return values[idx], scale
+
+
+def _ref_quant_dequant(
+    x: torch.Tensor,
+    group_size: int,
+    scale_dtype: torch.dtype,
+    scale_scale: float,
+    global_scale: float,
+) -> torch.Tensor:
+    """Per-group absmax FP4 quantize + dequantize, round to nearest even."""
+    code, scale = _ref_quant_codes(
+        x, group_size, scale_dtype, scale_scale, global_scale
+    )
+    return (code * (scale * global_scale)).flatten(start_dim=-2)
 
 
 def _ref_forward(
@@ -937,6 +962,23 @@ def test_row_parallel_sum_of_rank_outputs_equals_full(fmt, transform):
 
 
 @pytest.mark.parametrize("fmt", _FORMAT_NAMES)
+def test_replicated_nonzero_rank_loads_full_rows(fmt):
+    """A `ReplicatedLinear` is not sharded: rank 1 of 2 loads every row."""
+    dtype = torch.float32
+    ckpt = _make_checkpoint(fmt, _N, dtype, transform="3d")
+    x = _randn((7, _K), dtype, seed=32)
+    layer, method = _build("replicated", _N, dtype, tp_rank=1, tp_size=2)
+    assert (layer.tp_rank, layer.tp_size) == (1, 2)
+    assert [_shard_rank(layer, i) for i in range(3)] == [0, 0, 0]
+    assert layer.e2m1.shape == ckpt["e2m1"].shape
+    _load(layer, ckpt)
+    assert torch.equal(layer.e2m1, ckpt["e2m1"])
+    assert torch.equal(_view_u8(layer.scale_quant), _view_u8(ckpt["scale_quant"]))
+    method.process_weights_after_loading(layer)
+    _assert_close(method.apply(layer, x), _ref_forward(x, ckpt, fmt))
+
+
+@pytest.mark.parametrize("fmt", _FORMAT_NAMES)
 def test_merged_column_ranks_reassemble_full_output(fmt):
     dtype = torch.float32
     shards = _stacked_checkpoint(_GATE_UP, fmt, dtype, "3d", shared=True)
@@ -1008,6 +1050,82 @@ def test_qkv_gqa_replicated_kv_ranks_reassemble_full_output(fmt):
         out = method.apply(layer, x)
         assert out.shape == (5, 3 * head)
         _assert_close(out, expected)
+
+
+def _load_attached(layer: torch.nn.Module, ckpt: dict, shard_id) -> None:
+    """Load one shard the way `AutoWeightsLoader` does: no shard argument, the
+    `WeightsMapper` stacked rename left the shard id on the tensor itself."""
+    for name, value in ckpt.items():
+        param = getattr(layer, name)
+        tensor = (
+            value.to(param.device)
+            if name in _TENSOR_NAMES
+            else torch.tensor([value], dtype=torch.float32).to(param.device)
+        )
+        tensor.shard_id = shard_id
+        param.weight_loader(param, tensor)
+
+
+@pytest.mark.parametrize("kind", ["gate_up", "qkv"])
+@pytest.mark.parametrize("fmt", _FORMAT_NAMES)
+def test_loader_reads_shard_id_from_the_tensor(kind, fmt):
+    # Qwen3-MoE loads through `AutoWeightsLoader` + `hf_to_vllm_mapper`: the
+    # loader is called with the tensor only, so without the fallback every
+    # shard id is None and each projection is written into ALL shards.
+    dtype = torch.float32
+    sizes, shard_ids = (
+        (_GATE_UP, (0, 1)) if kind == "gate_up" else (_QKV, _QKV_SHARD_IDS)
+    )
+    shards = _stacked_checkpoint(sizes, fmt, dtype, "3d", shared=False)
+    x = _randn((5, _K), dtype, seed=25)
+
+    explicit, explicit_method = _build_stacked(kind, dtype)
+    for shard_id, shard in zip(shard_ids, shards):
+        _load(explicit, shard, shard_id=shard_id)
+    attached, attached_method = _build_stacked(kind, dtype)
+    for shard_id, shard in zip(shard_ids, shards):
+        _load_attached(attached, shard, shard_id)
+    # same raw buffers before processing (which pads them in place)
+    for name in _TENSOR_NAMES:
+        a, b = getattr(explicit, name), getattr(attached, name)
+        assert torch.equal(_view_u8(a), _view_u8(b)), name
+    for name in _SCALAR_NAMES:
+        assert torch.equal(getattr(explicit, name), getattr(attached, name)), name
+    assert attached.wush_loaded == explicit.wush_loaded
+
+    explicit_method.process_weights_after_loading(explicit)
+    expected = explicit_method.apply(explicit, x)
+    attached_method.process_weights_after_loading(attached)
+    _assert_close(attached_method.apply(attached, x), expected)
+
+
+@pytest.mark.parametrize(
+    ("capability", "is_sm100"),
+    [((10, 0), True), ((12, 0), False), ((12, 1), False)],
+)
+def test_moe_backend_selects_cutlass_mxfp4_on_sm100_only(
+    monkeypatch, capability, is_sm100
+):
+    # `get_device_capability` returns (major, minor): the SM100 check needs
+    # 100, not the bare major 10.
+    from vllm.model_executor.layers.quantization import wush_moe_experts
+
+    monkeypatch.setattr(wush_moe_experts, "_is_blackwell", lambda device: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: capability)
+    monkeypatch.setattr(
+        wush_moe_experts, "triton_mxfp4_dot_scaled_supported", lambda: False
+    )
+    flashinfer = pytest.importorskip("vllm.utils.flashinfer")
+    monkeypatch.setattr(flashinfer, "has_flashinfer_b12x_gemm", lambda: False)
+    device = torch.device("cuda", 0)
+    backend = wush_moe_experts.select_wush_moe_backend("mxfp4", "auto", device)
+    assert (backend == "cutlass_mxfp4") is is_sm100
+    # nvfp4 takes the CUTLASS path on every Blackwell part, not only SM100
+    monkeypatch.setattr(flashinfer, "has_flashinfer_b12x_gemm", lambda: True)
+    assert (
+        wush_moe_experts.select_wush_moe_backend("nvfp4", "auto", device)
+        == "cutlass_nvfp4"
+    )
 
 
 # ---------------------------------------------------------- GPU / Blackwell
@@ -1682,3 +1800,53 @@ def test_wush_compilation_fusion_passes(fmt, custom_ops):
         unfused = _UnfusedMultiShard(t, t2, ss, gs).cuda().to(dtype)
         torch.compile(unfused, backend=backend_unfused)(x.clone(), res.clone())
         assert rms_pass_unfused.matched_count == 0
+
+
+@pytest.mark.parametrize("fmt", _FORMAT_NAMES)
+@pytest.mark.parametrize("backend", ["emulation", "auto"])
+@pytest.mark.parametrize("k", [128, 160])
+@requires_blackwell
+def test_dequantize_weight_for_mla(fmt, backend, k):
+    """`get_and_maybe_dequant_weights` undoes the WUSH basis (`W_eff = W_q @ T^T`)."""
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        get_and_maybe_dequant_weights,
+    )
+
+    dtype = torch.bfloat16
+    n = 96  # non-multiple of 128 to exercise padding slice too
+    g = _FORMATS[fmt]["group_size"]
+    gen = torch.Generator().manual_seed(707)
+    # Asymmetric T catches any T vs T^T transpose error.
+    t = (
+        torch.randn((k // g, g, g), generator=gen) * 0.2
+        + torch.triu(torch.ones(g, g), diagonal=1) * 0.15
+    ).to(dtype)
+    ckpt = _make_checkpoint(fmt, n, dtype, k=k, weight_global_scale=0.5)
+    ckpt["transform"] = t
+    layer, method = _build(
+        "replicated",
+        n,
+        dtype,
+        k=k,
+        config=WushConfig(backend=backend),
+        device="cuda",
+    )
+    _load(layer, ckpt)
+    method.process_weights_after_loading(layer)
+
+    w_eff = get_and_maybe_dequant_weights(layer, out_dtype=torch.float32)
+    assert w_eff.shape == (n, k)
+    assert w_eff.dtype == torch.float32
+    assert torch.isfinite(w_eff).all()
+
+    w_q = wush_triton_ops.wush_dequantize_fp4_torch(
+        ckpt["e2m1"].cuda(),
+        ckpt["scale_quant"].cuda(),
+        ckpt["weight_global_scale"],
+        torch.float32,
+    )
+    x = (torch.randn((11, k), generator=gen) * 0.3).cuda()
+    x_t = wush_triton_ops.wush_block_transform_torch(x, t.cuda().float())
+    ref = x_t @ w_q.t()
+    got = x @ w_eff.t()
+    torch.testing.assert_close(got, ref, rtol=1e-4, atol=1e-4)

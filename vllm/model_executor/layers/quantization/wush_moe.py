@@ -145,19 +145,30 @@ def _replace_default(tensor: torch.Tensor, default: torch.Tensor) -> torch.Tenso
     return torch.where(torch.isnan(tensor), default, tensor)
 
 
-def _pack(
-    transforms: list[torch.Tensor | None], shared: bool, blocks: int
-) -> torch.Tensor | None:
+def _pack(transforms: list[torch.Tensor | None], shared: bool) -> torch.Tensor | None:
     if all(t is None for t in transforms):
         return None
     if any(t is None for t in transforms):
-        raise ValueError("transform is missing for some experts")
+        # An omitted per-expert transform (e.g. cold expert falling back to
+        # identity 'I') is mathematically the identity block transform.
+        ref = next(t for t in transforms if t is not None)
+        eye = torch.eye(ref.shape[-1], dtype=ref.dtype, device=ref.device)
+        if ref.ndim == 3:
+            eye = eye.unsqueeze(0).expand_as(ref).contiguous()
+        transforms = [eye if t is None else t for t in transforms]
+        shared = False
     if shared:
         return transforms[0]
+    if any(t.ndim == 3 for t in transforms) and any(t.ndim == 2 for t in transforms):
+        n_blocks = next(t.shape[0] for t in transforms if t.ndim == 3)
+        transforms = [
+            t.unsqueeze(0).expand(n_blocks, -1, -1).contiguous() if t.ndim == 2 else t
+            for t in transforms
+        ]
     stacked: torch.Tensor = torch.stack(transforms)
-    # A stacked `(E, G, G)` is ambiguous with the shared `(K // G, G, G)` form
-    # when `E == K // G`; a leading block axis makes it unambiguous.
-    if stacked.ndim == 3 and stacked.shape[0] == blocks:
+    # Stacked `(G, G)` matrices give `(E, G, G)`, ambiguous with the shared
+    # `(K // G, G, G)` form; a leading block axis makes it unambiguous.
+    if stacked.ndim == 3:
         stacked = stacked.unsqueeze(1)
     return stacked
 
@@ -460,14 +471,16 @@ class WushFusedMoEMethod(FusedMoEMethodBase):
                 f"{staging['fmt']}/{staging['group_size']}"
             )
         e, i = layer.wush_num_local_experts, layer.wush_intermediate_size
+        # Called from `weight_loader`, outside any device context.
+        device = layer.w13_e2m1.device
         if layer.w13_scale_quant.numel() == 0:
             hidden = layer.wush_hidden_size
             layer.w13_scale_quant.data = torch.zeros(
-                (e, 2 * i, hidden // group_size), dtype=dtype
+                (e, 2 * i, hidden // group_size), dtype=dtype, device=device
             )
         if layer.w2_scale_quant.numel() == 0:
             layer.w2_scale_quant.data = torch.zeros(
-                (e, layer.wush_hidden_size, i // group_size), dtype=dtype
+                (e, layer.wush_hidden_size, i // group_size), dtype=dtype, device=device
             )
         staging["fmt"], staging["group_size"] = fmt, group_size
         if layer.w13_scale_quant.dtype != dtype:
@@ -523,14 +536,14 @@ class WushFusedMoEMethod(FusedMoEMethodBase):
             shape = (e, slots) if slots > 1 else (e,)
             w = _replace_default(
                 getattr(layer, f"{prefix_name}_weight_global_scale").data,
-                torch.full(shape, default_w),
+                torch.full(shape, default_w, device=device),
             )
             a = _replace_default(
                 getattr(layer, f"{prefix_name}_activation_global_scale").data, w
             )
             s = _replace_default(
                 getattr(layer, f"{prefix_name}_activation_scale_scale").data,
-                torch.full(shape, default_ss),
+                torch.full(shape, default_ss, device=device),
             )
             return {"w": w, "a": a, "s": s}
 
@@ -585,7 +598,7 @@ class WushFusedMoEMethod(FusedMoEMethodBase):
         def finish_transform(
             transforms: list, shared: bool, blocks: int
         ) -> torch.Tensor | None:
-            out = _pack(transforms, shared, blocks)
+            out = _pack(transforms, shared)
             if out is None:
                 return None
             return (

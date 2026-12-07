@@ -35,8 +35,6 @@ from vllm.model_executor.layers.quantization.utils.wush_triton_ops import (
     wush_transform_quantize_fp4,
 )
 
-_MXFP4_BACKENDS = ("cutlass_mxfp4", "triton_mxfp4", "b12x_mxfp4")
-
 
 def select_wush_moe_backend(fmt: str, backend_cfg: str, device: torch.device) -> str:
     """Pick the grouped GEMM backend for a WUSH FP4 MoE layer.
@@ -56,7 +54,9 @@ def select_wush_moe_backend(fmt: str, backend_cfg: str, device: torch.device) ->
         return "emulation"
     from vllm.utils.flashinfer import has_flashinfer_b12x_gemm
 
-    cc = torch.cuda.get_device_capability(device)[0]
+    # (major, minor), e.g. (10, 0) for SM100 and (12, 0) for SM120 -> 100 / 120
+    major, minor = torch.cuda.get_device_capability(device)
+    cc = major * 10 + minor
     if fmt == "nvfp4":
         if backend_cfg in ("auto", "cutlass", "flashinfer", "b12x"):
             return "cutlass_nvfp4"
@@ -124,11 +124,31 @@ def _shuffle_rows(
     return shuffle_rows_torch(x, dst2src_map)
 
 
-def _scale_by_expert(c1: torch.Tensor, expert_offsets: torch.Tensor, alphas):
-    for e in range(expert_offsets.numel() - 1):
-        start, end = int(expert_offsets[e]), int(expert_offsets[e + 1])
-        if start != end:
-            c1[start:end] *= alphas[e].to(c1.dtype)
+def _row_expert_ids(
+    num_rows: int, expert_offsets: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Map each grouped row to its owning local expert id without host sync."""
+    num_experts = expert_offsets.numel() - 1
+    row_idx = torch.arange(
+        num_rows, device=expert_offsets.device, dtype=expert_offsets.dtype
+    )
+    valid = row_idx < expert_offsets[-1]
+    # Expert `e` owns `[expert_offsets[e], expert_offsets[e + 1])`; `right=True`
+    # skips empty experts where `expert_offsets[e] == expert_offsets[e + 1]`.
+    expert_ids = (
+        torch.searchsorted(expert_offsets[1:], row_idx, right=True)
+        .clamp_(max=num_experts - 1)
+        .to(torch.long)
+    )
+    return expert_ids, valid
+
+
+def _scale_by_expert(c1: torch.Tensor, expert_offsets: torch.Tensor, alphas) -> None:
+    if c1.size(0) == 0 or expert_offsets.numel() <= 1:
+        return
+    expert_ids, valid = _row_expert_ids(c1.size(0), expert_offsets)
+    scale = torch.where(valid, alphas[expert_ids].to(c1.dtype), c1.new_ones(()))
+    c1.mul_(scale.unsqueeze(-1))
 
 
 def _grouped_mm_data(
@@ -310,7 +330,7 @@ class WushFp4Experts(mk.FusedMoEExpertsModular):
                     blockscale_offsets,
                     self.state.is_mxfp4,
                     out.dtype,
-                    alphas=alphas,
+                    alphas=None if self.state.is_mxfp4 else alphas,
                 )
             )
 
@@ -497,9 +517,15 @@ class WushFp4Experts(mk.FusedMoEExpertsModular):
         m, topk = hidden_states.size(0), topk_ids.size(1)
         i_pad = state.intermediate_size_padded
         c1 = workspace13[: m * topk, : 2 * i_pad]
+        if workspace13.stride(0) != 2 * i_pad:
+            # `2 * i_pad < hidden`: the GEMMs write rows at stride `2 * i_pad`.
+            c1 = workspace13.flatten()[: m * topk * 2 * i_pad].view(m * topk, 2 * i_pad)
         self._gemm1(c1, x_pad, prequant, w1, meta, use_cuda_op)
 
-        no_epilogue_alpha = state.backend in _MXFP4_BACKENDS
+        # Only the NVFP4 CUTLASS GEMM scales in its epilogue. Every MXFP4
+        # backend (the emulation included) folds `alpha1` into the quantize
+        # and the w2 alpha into the routing weights instead.
+        no_epilogue_alpha = state.is_mxfp4
         if state.split_w13_shards and no_epilogue_alpha:
             _scale_by_expert_half(c1, expert_offsets, state.w1_alphas, state.w3_alphas)
             alpha1_fused = None
@@ -568,9 +594,12 @@ class WushFp4Experts(mk.FusedMoEExpertsModular):
 def _scale_by_expert_half(
     c1: torch.Tensor, expert_offsets: torch.Tensor, w1_alphas, w3_alphas
 ) -> None:
+    if c1.size(0) == 0 or expert_offsets.numel() <= 1:
+        return
     i_pad = c1.size(1) // 2
-    for e in range(expert_offsets.numel() - 1):
-        start, end = int(expert_offsets[e]), int(expert_offsets[e + 1])
-        if start != end:
-            c1[start:end, :i_pad] *= w1_alphas[e].to(c1.dtype)
-            c1[start:end, i_pad:] *= w3_alphas[e].to(c1.dtype)
+    expert_ids, valid = _row_expert_ids(c1.size(0), expert_offsets)
+    one = c1.new_ones(())
+    s1 = torch.where(valid, w1_alphas[expert_ids].to(c1.dtype), one).unsqueeze(-1)
+    s3 = torch.where(valid, w3_alphas[expert_ids].to(c1.dtype), one).unsqueeze(-1)
+    c1[:, :i_pad].mul_(s1)
+    c1[:, i_pad:].mul_(s3)

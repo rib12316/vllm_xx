@@ -578,6 +578,11 @@ def get_and_maybe_dequant_weights(
     while hasattr(layer, "base_layer") and hasattr(layer.base_layer, "quant_method"):
         layer = layer.base_layer
 
+    if layer.quant_method is not None and hasattr(
+        layer.quant_method, "dequantize_weight"
+    ):
+        return layer.quant_method.dequantize_weight(layer, out_dtype=out_dtype)
+
     weight = get_attribute_fallback(layer, ["weight", "qweight", "weight_packed"])
 
     # Unquantized layer (or one dequantized after loading): its weights

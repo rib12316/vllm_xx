@@ -166,6 +166,7 @@ class _WushShard:
 
     act_global_scale: torch.Tensor
     act_scale_scale: torch.Tensor
+    weight_global_scale: torch.Tensor
     alpha: torch.Tensor
     """`(act_gs * w_gs)` as a `(1,)` fp32 tensor."""
 
@@ -459,7 +460,9 @@ class WushLinearMethod(LinearMethodBase):
             s = scale.narrow(0, offset, n)
             transform = _pad_transform(transforms[i], k, k_pad, group_size, act_dtype)
             alpha = (a_gs[i] * w_gs[i]).reshape(1).to(torch.float32)
-            shard = _WushShard(offset, n, w, s, transform, a_gs[i], a_ss[i], alpha)
+            shard = _WushShard(
+                offset, n, w, s, transform, a_gs[i], a_ss[i], w_gs[i], alpha
+            )
             if backend == "emulation":
                 shard.weight = _dequantize(w, s, w_gs[i], act_dtype)
                 shard.scale = None
@@ -545,6 +548,46 @@ class WushLinearMethod(LinearMethodBase):
         if bias is not None:
             out = out + bias
         return out.view(out_shape)
+
+    def dequantize_weight(
+        self,
+        layer: torch.nn.Module,
+        out_dtype: torch.dtype = torch.float32,
+    ) -> torch.Tensor:
+        """Return unquantized weight `[out, in]` in the untransformed input basis.
+
+        Used by MLA weight absorption (`split_kv_b_proj` ->
+        `get_and_maybe_dequant_weights`) where the absorbed projection multiplies
+        untransformed latents: `(x @ T) @ W_tilde^T == x @ (W_tilde @ T^T)^T`.
+        """
+        k = layer.wush_input_size_per_partition
+        k_pad = layer.wush_k_pad
+        group_size = layer.wush_group_size
+        is_mx = layer.wush_is_mxfp4
+        scale_dtype = torch.float8_e8m0fnu if is_mx else torch.float8_e4m3fn
+        parts: list[torch.Tensor] = []
+        for sh in layer.wush_shards:
+            if layer.wush_backend == "emulation":
+                w_t = sh.weight.to(torch.float32)
+            else:
+                assert sh.scale is not None
+                n_pad = sh.weight.shape[0]
+                s_unswizzled = _triton_ops().unswizzle_fp4_scales_torch(
+                    sh.scale.view(scale_dtype), n_pad, k_pad // group_size
+                )
+                w_t = _dequantize(
+                    sh.weight, s_unswizzled, sh.weight_global_scale, torch.float32
+                )[: sh.out_size, :k]
+            if sh.transform is not None:
+                t = sh.transform
+                if t.ndim == 3:
+                    t = t[: k // group_size]
+                w_t = _triton_ops().wush_block_transform_torch(
+                    w_t, t.to(torch.float32).transpose(-1, -2)
+                )
+            parts.append(w_t)
+        out = parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
+        return out.to(out_dtype).contiguous()
 
     @staticmethod
     def _merge_outputs(
@@ -651,6 +694,8 @@ def _shard_indices(layer: torch.nn.Module, shard_id: Any) -> list[int]:
 
 
 def _shard_rank(layer: torch.nn.Module, index: int) -> int:
+    if isinstance(layer, ReplicatedLinear):
+        return 0
     if isinstance(layer, QKVParallelLinear) and index > 0:
         return layer.tp_rank // layer.num_kv_head_replicas
     return layer.tp_rank
@@ -819,6 +864,11 @@ def _make_loader(layer: torch.nn.Module, name: str):
         loaded_shard_id: Any = None,
         **kwargs,
     ) -> None:
+        if loaded_shard_id is None:
+            # `AutoWeightsLoader` calls the loader with the tensor only; a
+            # `WeightsMapper` stacked rename (q/k/v -> qkv_proj, gate/up ->
+            # gate_up_proj) carries the shard id on the tensor itself.
+            loaded_shard_id = getattr(loaded_weight, "shard_id", None)
         indices = _shard_indices(layer, loaded_shard_id)
         if name in _SCALAR_NAMES:
             _load_scalar(layer, name, param, loaded_weight, indices)
