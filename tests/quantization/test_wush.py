@@ -1850,3 +1850,20 @@ def test_dequantize_weight_for_mla(fmt, backend, k):
     ref = x_t @ w_q.t()
     got = x @ w_eff.t()
     torch.testing.assert_close(got, ref, rtol=1e-4, atol=1e-4)
+
+
+def test_get_and_maybe_dequant_weights_unquantized_regression():
+    """UnquantizedLinearMethod inherits QuantizeMethodBase.dequantize_weight(layer)
+    (without out_dtype); get_and_maybe_dequant_weights must not intercept it."""
+    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        get_and_maybe_dequant_weights,
+    )
+
+    layer = torch.nn.Module()
+    layer.quant_method = UnquantizedLinearMethod()
+    w = torch.randn(32, 64, dtype=torch.bfloat16)
+    layer.weight = torch.nn.Parameter(w, requires_grad=False)
+    got = get_and_maybe_dequant_weights(layer, out_dtype=torch.float32)
+    assert got.dtype == torch.float32
+    torch.testing.assert_close(got, w.float())

@@ -571,6 +571,7 @@ def get_and_maybe_dequant_weights(
     from vllm.model_executor.layers.quantization.online.fp8 import (
         Fp8PerTensorOnlineLinearMethod,
     )
+    from vllm.model_executor.layers.quantization.wush import WushLinearMethod
 
     # LoRA linear wrappers store quantization metadata on `base_layer`.
     # Unwrap here so callers can pass either a raw linear layer or its LoRA
@@ -578,9 +579,7 @@ def get_and_maybe_dequant_weights(
     while hasattr(layer, "base_layer") and hasattr(layer.base_layer, "quant_method"):
         layer = layer.base_layer
 
-    if layer.quant_method is not None and hasattr(
-        layer.quant_method, "dequantize_weight"
-    ):
+    if isinstance(layer.quant_method, WushLinearMethod):
         return layer.quant_method.dequantize_weight(layer, out_dtype=out_dtype)
 
     weight = get_attribute_fallback(layer, ["weight", "qweight", "weight_packed"])
